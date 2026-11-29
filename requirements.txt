@@ -1,2 +1,5 @@
 streamlit
-google-genai
+matplotlib
+plotly
+ezdxf
+numpy
