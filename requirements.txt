@@ -6,3 +6,4 @@ numpy
 pandas
 google-genai
 streamlit-drawable-canvas
+streamlit-drawable-canvas==0.12.0
