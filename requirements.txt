@@ -5,3 +5,4 @@ ezdxf
 numpy
 pandas
 google-genai
+streamlit-drawable-canvas
