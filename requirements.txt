@@ -4,3 +4,4 @@ plotly
 ezdxf
 numpy
 google-genai
+pandas
