@@ -3,5 +3,5 @@ matplotlib
 plotly
 ezdxf
 numpy
-google-genai
 pandas
+google-genai
