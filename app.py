@@ -1,526 +1,533 @@
-
 import streamlit as st
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import plotly.graph_objects as go
 import ezdxf
 import io
-import math
 import json
-from google import genai
+import re
+import math
+import pandas as pd
 
-# =====================================
-# 1. БЕТ БАПТАУЛАРЫ
-# =====================================
+# ==========================================
+# PLANAI — AI ROOM DIMENSION PLANNER
+# ==========================================
 
 st.set_page_config(
-    page_title="PlanAI | Smart Housing",
+    page_title="PlanAI",
     page_icon="🏠",
     layout="wide"
 )
 
-st.markdown("""
-<style>
-.stApp {
-    background: #F3F6FA;
-}
-h1, h2, h3 {
-    color: #173B65;
-}
-div.stButton > button {
-    background: #173B65;
-    color: white;
-    border-radius: 9px;
-    min-height: 42px;
-}
-</style>
-""", unsafe_allow_html=True)
+st.title("🏠 PlanAI — AI House Planner")
+st.write("AI көмегімен үй жоспарын жасаңыз және бөлме өлшемдерін өзіңіз өзгертіңіз.")
 
+# ==========================================
+# 1. DEFAULT ROOMS
+# ==========================================
 
-# =====================================
-# 2. GEMINI AI
-# =====================================
+DEFAULT_ROOMS = [
+    {"Бөлме": "Қонақ бөлме", "Ұзындығы (м)": 5.0, "Ені (м)": 4.0},
+    {"Бөлме": "Ас үй", "Ұзындығы (м)": 3.5, "Ені (м)": 3.0},
+    {"Бөлме": "Жатын бөлме 1", "Ұзындығы (м)": 4.0, "Ені (м)": 3.5},
+    {"Бөлме": "Жатын бөлме 2", "Ұзындығы (м)": 3.5, "Ені (м)": 3.0},
+    {"Бөлме": "Жуынатын бөлме", "Ұзындығы (м)": 2.5, "Ені (м)": 2.0},
+    {"Бөлме": "Дәліз", "Ұзындығы (м)": 3.0, "Ені (м)": 1.8},
+]
 
-def generate_ai_plan(width, depth, bedrooms, family, style, budget, wishes):
+if "rooms_df" not in st.session_state:
+    st.session_state.rooms_df = pd.DataFrame(DEFAULT_ROOMS)
 
-    api_key = st.secrets.get("GEMINI_API_KEY")
+# ==========================================
+# 2. SIDEBAR SETTINGS
+# ==========================================
+
+st.sidebar.header("⚙️ Үй параметрлері")
+
+house_type = st.sidebar.selectbox(
+    "Үй түрі",
+    ["Бір қабатты үй", "Екі қабатты үй", "Шағын коттедж"]
+)
+
+target_area = st.sidebar.number_input(
+    "Үйдің жоспарланған ауданы (м²)",
+    min_value=30.0,
+    max_value=500.0,
+    value=100.0,
+    step=5.0
+)
+
+wall_height = st.sidebar.number_input(
+    "Қабырға биіктігі (м)",
+    min_value=2.2,
+    max_value=5.0,
+    value=3.0,
+    step=0.1
+)
+
+# ==========================================
+# 3. GEMINI AI ROOM SUGGESTIONS
+# ==========================================
+
+def generate_ai_dimensions(area, house, api_key):
+    """
+    Gemini бөлмелердің атауы мен өлшемдерін ұсынады.
+    API істемесе, төмендегі әдепкі жоспар қолданылады.
+    """
 
     if not api_key:
-        raise ValueError(
-            "GEMINI_API_KEY табылмады. "
-            "Streamlit Cloud → Settings → Secrets бөлімін тексер."
+        return None, "Gemini API кілті табылмады."
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+
+        prompt = f"""
+        Сен кәсіби үй жоспарлаушы көмекшісісің.
+
+        Үй түрі: {house}
+        Жоспарланған жалпы аудан: шамамен {area} шаршы метр.
+
+        5-8 бөлмеден тұратын үй жоспарын ұсын.
+        Әр бөлменің ұзындығы мен енін метрмен көрсет.
+        Бөлмелердің өлшемдері оң сан болуы керек.
+        Барлық бөлмелердің аудандарының қосындысы жоспарланған ауданға
+        мүмкіндігінше жақын болсын.
+
+        Тек төмендегі JSON форматында жауап бер:
+        {{
+            "rooms": [
+                {{
+                    "name": "Қонақ бөлме",
+                    "length": 5.0,
+                    "width": 4.0
+                }}
+            ]
+        }}
+
+        JSON-нан басқа мәтін жазба.
+        """
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt
         )
 
-    client = genai.Client(api_key=api_key)
+        result_text = response.text.strip()
 
-    prompt = f"""
-Сен тұрғын үйді жоспарлауға көмектесетін AI көмекшісісің.
+        # JSON ішіндегі артық Markdown белгілерін алып тастау
+        result_text = re.sub(r"```json|```", "", result_text).strip()
 
-Пайдаланушының талаптары:
-Үй ұзындығы: {width} метр
-Үй ені: {depth} метр
-Жатын бөлмелер саны: {bedrooms}
-Отбасы мүшелері: {family}
-Интерьер стилі: {style}
-Бюджет: {budget}
-Қосымша талаптар: {wishes}
+        data = json.loads(result_text)
 
-Міндетің:
-- Қосымша қажет бөлмелерді анықта.
-- Негізгі бөлмелерді қайталама.
-- Ең көбі 5 қосымша бөлме ұсын.
-- Бөлме атауларын қазақ тілінде жаз.
-- Жобаның қысқаша түсіндірмесін бер.
+        if "rooms" not in data or not isinstance(data["rooms"], list):
+            return None, "Gemini жауабының форматы дұрыс емес."
 
-Қосымша бөлмелерге рұқсат етілген атаулар:
-Гараж, Кабинет, Киім бөлмесі, Қойма,
-Кір жуатын бөлме, Балалар бөлмесі,
-Қонақ жатын бөлмесі, Ойын бөлмесі,
-Терраса, Екінші жуынатын бөлме.
+        cleaned_rooms = []
 
-Жауапты тек JSON форматында бер:
-{{
-    "extra_rooms": ["Гараж", "Кабинет"],
-    "explanation": "Жобаның қысқаша сипаттамасы"
-}}
-"""
+        for room in data["rooms"]:
+            name = str(room.get("name", "Бөлме"))[:50]
+            length = float(room.get("length", 0))
+            width = float(room.get("width", 0))
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_json_schema": {
-                "type": "OBJECT",
-                "properties": {
-                    "extra_rooms": {
-                        "type": "ARRAY",
-                        "items": {"type": "STRING"}
-                    },
-                    "explanation": {
-                        "type": "STRING"
-                    }
-                },
-                "required": ["extra_rooms", "explanation"]
-            }
-        }
+            if (
+                math.isfinite(length)
+                and math.isfinite(width)
+                and 1.0 <= length <= 20.0
+                and 1.0 <= width <= 20.0
+            ):
+                cleaned_rooms.append({
+                    "Бөлме": name,
+                    "Ұзындығы (м)": round(length, 2),
+                    "Ені (м)": round(width, 2)
+                })
+
+        if not cleaned_rooms:
+            return None, "AI жарамды бөлме өлшемдерін ұсынбады."
+
+        return pd.DataFrame(cleaned_rooms), None
+
+    except Exception as e:
+        return None, f"Gemini қатесі: {str(e)}"
+
+
+# ==========================================
+# 4. AI BUTTON
+# ==========================================
+
+st.subheader("🤖 AI бөлме өлшемдерін ұсынсын")
+
+st.write(
+    "Gemini үйдің жалпы ауданы мен түріне қарап бөлмелердің "
+    "ұзындығы мен енін ұсынады. Ұсынылған өлшемдерді кейін өзгерте аласыз."
+)
+
+if st.button("✨ AI арқылы бөлме өлшемдерін ұсыну", type="primary"):
+
+    try:
+        api_key = st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        api_key = ""
+
+    with st.spinner("Gemini бөлме өлшемдерін есептеп жатыр..."):
+        ai_df, error = generate_ai_dimensions(
+            target_area,
+            house_type,
+            api_key
+        )
+
+    if ai_df is not None:
+        st.session_state.rooms_df = ai_df
+        st.success("AI бөлме өлшемдерін ұсынды! Енді оларды өзгерте аласыз.")
+        st.rerun()
+    else:
+        st.error(error)
+
+        st.info(
+            "AI ұсынысы алынбады. Төмендегі бөлме өлшемдерін қолмен өзгерте аласыз."
+        )
+
+# ==========================================
+# 5. USER EDITABLE ROOM TABLE
+# ==========================================
+
+st.subheader("📐 Бөлме өлшемдерін өзгерту")
+
+st.caption(
+    "Кестедегі бөлме атауын, ұзындығын және енін өзгертіңіз. "
+    "Жаңа бөлме қосуға немесе қажет емес бөлмені өшіруге болады."
+)
+
+edited_df = st.data_editor(
+    st.session_state.rooms_df,
+    num_rows="dynamic",
+    use_container_width=True,
+    column_config={
+        "Бөлме": st.column_config.TextColumn(
+            "Бөлме атауы",
+            required=True
+        ),
+        "Ұзындығы (м)": st.column_config.NumberColumn(
+            "Ұзындығы (м)",
+            min_value=1.0,
+            max_value=20.0,
+            step=0.1,
+            format="%.2f"
+        ),
+        "Ені (м)": st.column_config.NumberColumn(
+            "Ені (м)",
+            min_value=1.0,
+            max_value=20.0,
+            step=0.1,
+            format="%.2f"
+        )
+    },
+    key="room_editor"
+)
+
+st.session_state.rooms_df = edited_df
+
+# ==========================================
+# 6. VALIDATE DIMENSIONS
+# ==========================================
+
+rooms = []
+
+for _, row in edited_df.iterrows():
+    try:
+        name = str(row["Бөлме"]).strip()
+        length = float(row["Ұзындығы (м)"])
+        width = float(row["Ені (м)"])
+
+        if (
+            name
+            and math.isfinite(length)
+            and math.isfinite(width)
+            and length > 0
+            and width > 0
+        ):
+            rooms.append({
+                "name": name,
+                "length": length,
+                "width": width,
+                "area": length * width
+            })
+    except Exception:
+        continue
+
+if not rooms:
+    st.warning("Жоспар жасау үшін кемінде бір бөлме енгізіңіз.")
+    st.stop()
+
+# ==========================================
+# 7. CALCULATE ROOM POSITIONS
+# ==========================================
+
+def calculate_layout(room_list):
+    """
+    Бөлмелерді екі бағанға орналастырады.
+    Әр бөлменің нақты ұзындығы мен ені сақталады.
+    """
+
+    columns = [[], []]
+
+    for i, room in enumerate(room_list):
+        columns[i % 2].append(room)
+
+    col_widths = []
+
+    for column in columns:
+        if column:
+            col_widths.append(max(r["length"] for r in column))
+        else:
+            col_widths.append(0)
+
+    positions = []
+    x_offsets = [0, col_widths[0]]
+
+    for col_index, column in enumerate(columns):
+        y = 0
+
+        for room in column:
+            positions.append({
+                **room,
+                "x": x_offsets[col_index],
+                "y": y
+            })
+
+            y += room["width"]
+
+    total_width = sum(col_widths)
+
+    column_heights = [
+        sum(r["width"] for r in column)
+        for column in columns
+    ]
+
+    total_height = max(column_heights) if column_heights else 0
+
+    return positions, total_width, total_height
+
+
+positions, house_width, house_depth = calculate_layout(rooms)
+
+# ==========================================
+# 8. AREA INFORMATION
+# ==========================================
+
+total_room_area = sum(room["area"] for room in rooms)
+layout_area = house_width * house_depth
+
+st.subheader("📊 Жоба көрсеткіштері")
+
+c1, c2, c3, c4 = st.columns(4)
+
+c1.metric("Бөлмелер саны", len(rooms))
+c2.metric("Бөлмелер ауданы", f"{total_room_area:.1f} м²")
+c3.metric("Жоспар ені", f"{house_width:.1f} м")
+c4.metric("Жоспар ұзындығы", f"{house_depth:.1f} м")
+
+st.caption(
+    f"Бөлмелер аудандарының қосындысы: {total_room_area:.1f} м². "
+    f"Сыртқы жоспар шекарасының ауданы: {layout_area:.1f} м²."
+)
+
+if total_room_area > target_area:
+    st.warning(
+        "Бөлмелер аудандары жоспарланған үй ауданынан үлкен. "
+        "Өлшемдерді азайтуды қарастырыңыз."
     )
 
-    result = json.loads(response.text)
+# ==========================================
+# 9. 2D FLOOR PLAN
+# ==========================================
 
-    allowed_rooms = [
-        "Гараж",
-        "Кабинет",
-        "Киім бөлмесі",
-        "Қойма",
-        "Кір жуатын бөлме",
-        "Балалар бөлмесі",
-        "Қонақ жатын бөлмесі",
-        "Ойын бөлмесі",
-        "Терраса",
-        "Екінші жуынатын бөлме"
-    ]
+def draw_2d_plan(positions, width, depth):
+    fig, ax = plt.subplots(figsize=(11, 8))
 
-    extra_rooms = []
+    # Сыртқы шекара
+    ax.add_patch(
+        patches.Rectangle(
+            (0, 0),
+            width,
+            depth,
+            fill=False,
+            linewidth=3,
+            edgecolor="black"
+        )
+    )
 
-    for room in result.get("extra_rooms", []):
-        if room in allowed_rooms and room not in extra_rooms:
-            extra_rooms.append(room)
-
-    return extra_rooms[:5], result.get("explanation", "")
-
-
-# =====================================
-# 3. БӨЛМЕЛЕРДІ ЖОСПАРЛАУ
-# =====================================
-
-def create_rooms(width, depth, bedrooms, extra_rooms=None):
-
-    rooms = [
-        "Қонақ бөлме",
-        "Асүй"
-    ]
-
-    for i in range(bedrooms):
-        rooms.append(f"Жатын бөлме {i + 1}")
-
-    rooms += [
-        "Жуынатын бөлме",
-        "Дәліз"
-    ]
-
-    if extra_rooms:
-        rooms.extend(extra_rooms)
-
-    columns = 2
-    rows = math.ceil(len(rooms) / columns)
-
-    cell_w = width / columns
-    cell_h = depth / rows
-
-    result = []
-
-    for i, name in enumerate(rooms):
-
-        col = i % columns
-        row = i // columns
-
-        x = col * cell_w
-        y = depth - (row + 1) * cell_h
-
-        result.append({
-            "name": name,
-            "x": x,
-            "y": y,
-            "w": cell_w,
-            "h": cell_h
-        })
-
-    return result
-
-
-# =====================================
-# 4. 2D СЫЗБА
-# =====================================
-
-def create_2d(width, depth, rooms):
-
-    fig, ax = plt.subplots(figsize=(12, 9))
-    ax.set_facecolor("#FFFFFF")
-
-    for room in rooms:
-
+    for room in positions:
         x = room["x"]
         y = room["y"]
-        w = room["w"]
-        h = room["h"]
+        length = room["length"]
+        room_width = room["width"]
 
-        rect = patches.Rectangle(
-            (x, y), w, h,
+        rectangle = patches.Rectangle(
+            (x, y),
+            length,
+            room_width,
             linewidth=2,
-            edgecolor="#173B65",
-            facecolor="#EAF1F8"
+            edgecolor="black",
+            facecolor="#E8F1FA"
         )
 
-        ax.add_patch(rect)
+        ax.add_patch(rectangle)
+
+        label = (
+            f'{room["name"]}\n'
+            f'{length:.1f} × {room_width:.1f} м\n'
+            f'{room["area"]:.1f} м²'
+        )
 
         ax.text(
-            x + w / 2,
-            y + h / 2,
-            room["name"],
+            x + length / 2,
+            y + room_width / 2,
+            label,
             ha="center",
             va="center",
-            fontsize=9,
-            fontweight="bold"
+            fontsize=8
         )
 
-        # Есік белгісі
-        door_x = x + w * 0.12
-        door_y = y
-
-        ax.plot(
-            [door_x, door_x],
-            [door_y, door_y + min(0.85, h * 0.2)],
-            color="#A66B32",
-            linewidth=4
-        )
-
-        # Терезе белгісі
-        window_y = y + h
-
-        ax.plot(
-            [x + w * 0.35, x + w * 0.70],
-            [window_y, window_y],
-            color="#1597D4",
-            linewidth=5
-        )
-
-        # Жиһаз белгілері
-        fx = x + w * 0.25
-        fy = y + h * 0.20
-
-        if "Жатын" in room["name"] or "Балалар" in room["name"]:
-
-            furniture = patches.Rectangle(
-                (fx, fy),
-                w * 0.40,
-                h * 0.25,
-                facecolor="#B7CBE0",
-                edgecolor="#173B65"
-            )
-            ax.add_patch(furniture)
-
-            ax.text(
-                fx + w * 0.20,
-                fy + h * 0.12,
-                "Төсек",
-                ha="center",
-                fontsize=7
-            )
-
-        elif "Асүй" in room["name"]:
-
-            furniture = patches.Rectangle(
-                (fx, fy),
-                w * 0.45,
-                h * 0.18,
-                facecolor="#D6C4A8",
-                edgecolor="#806747"
-            )
-            ax.add_patch(furniture)
-
-        elif "Қонақ" in room["name"]:
-
-            furniture = patches.Rectangle(
-                (fx, fy),
-                w * 0.45,
-                h * 0.20,
-                facecolor="#B6D6C5",
-                edgecolor="#34785A"
-            )
-            ax.add_patch(furniture)
-
-        elif "Жуынатын" in room["name"]:
-
-            furniture = patches.Rectangle(
-                (fx, fy),
-                w * 0.30,
-                h * 0.20,
-                facecolor="#B9E0EB",
-                edgecolor="#32849B"
-            )
-            ax.add_patch(furniture)
-
-    # Сыртқы өлшемдер
-    ax.annotate(
-        "",
-        xy=(0, -0.8),
-        xytext=(width, -0.8),
-        arrowprops=dict(arrowstyle="<->")
-    )
-
-    ax.text(
-        width / 2, -1.2,
-        f"{width:.1f} м",
-        ha="center"
-    )
-
-    ax.annotate(
-        "",
-        xy=(-0.8, 0),
-        xytext=(-0.8, depth),
-        arrowprops=dict(arrowstyle="<->")
-    )
-
-    ax.text(
-        -1.2, depth / 2,
-        f"{depth:.1f} м",
-        rotation=90,
-        ha="center"
-    )
-
-    ax.set_xlim(-2, width + 1)
-    ax.set_ylim(-2, depth + 1)
+    ax.set_xlim(-0.5, width + 0.5)
+    ax.set_ylim(-0.5, depth + 0.5)
     ax.set_aspect("equal")
-
-    ax.set_title(
-        "PlanAI — 2D тұрғын үй жоспары",
-        fontsize=16,
-        fontweight="bold"
-    )
-
-    ax.set_xlabel("Өлшем метрмен")
-    ax.set_ylabel("Өлшем метрмен")
-    ax.grid(alpha=0.15)
-
-    fig.tight_layout()
+    ax.set_xlabel("Метр")
+    ax.set_ylabel("Метр")
+    ax.set_title("PlanAI — 2D үй жоспары")
+    ax.grid(True, linestyle="--", alpha=0.3)
 
     return fig
 
 
-# =====================================
-# 5. 3D МОДЕЛЬ
-# =====================================
+st.subheader("🏠 2D үй жоспары")
 
-def add_box(fig, x, y, z, dx, dy, dz, color):
+fig = draw_2d_plan(positions, house_width, house_depth)
+st.pyplot(fig)
 
-    vertices = [
-        [x, y, z],
-        [x + dx, y, z],
-        [x + dx, y + dy, z],
-        [x, y + dy, z],
-        [x, y, z + dz],
-        [x + dx, y, z + dz],
-        [x + dx, y + dy, z + dz],
-        [x, y + dy, z + dz]
-    ]
+# ==========================================
+# 10. 3D HOUSE MODEL
+# ==========================================
 
-    faces = [
-        [0, 1, 2], [0, 2, 3],
-        [4, 5, 6], [4, 6, 7],
-        [0, 1, 5], [0, 5, 4],
-        [1, 2, 6], [1, 6, 5],
-        [2, 3, 7], [2, 7, 6],
-        [3, 0, 4], [3, 4, 7]
-    ]
-
-    fig.add_trace(go.Mesh3d(
-        x=[v[0] for v in vertices],
-        y=[v[1] for v in vertices],
-        z=[v[2] for v in vertices],
-        i=[f[0] for f in faces],
-        j=[f[1] for f in faces],
-        k=[f[2] for f in faces],
-        color=color,
-        opacity=0.9,
-        flatshading=True,
-        showscale=False
-    ))
-
-
-def create_3d(width, depth, rooms):
-
+def create_3d_model(positions, width, depth, height):
     fig = go.Figure()
 
-    wall_h = 2.8
-    wall_t = 0.12
+    def add_wall(x1, y1, x2, y2):
+        fig.add_trace(
+            go.Scatter3d(
+                x=[x1, x2, x2, x1, x1],
+                y=[y1, y2, y2, y1, y1],
+                z=[0, 0, height, height, 0],
+                mode="lines",
+                line=dict(color="black", width=5),
+                showlegend=False
+            )
+        )
+
+    # Әр бөлменің қабырғалары
+    for room in positions:
+        x = room["x"]
+        y = room["y"]
+        l = room["length"]
+        w = room["width"]
+
+        add_wall(x, y, x + l, y)
+        add_wall(x + l, y, x + l, y + w)
+        add_wall(x + l, y + w, x, y + w)
+        add_wall(x, y + w, x, y)
 
     # Еден
-    add_box(
-        fig, 0, 0, 0,
-        width, depth, 0.12,
-        "#D5DCE5"
+    fig.add_trace(
+        go.Mesh3d(
+            x=[0, width, width, 0],
+            y=[0, 0, depth, depth],
+            z=[0, 0, 0, 0],
+            i=[0, 0],
+            j=[1, 2],
+            k=[2, 3],
+            color="lightblue",
+            opacity=0.25,
+            showlegend=False
+        )
     )
-
-    # Бөлме едендері
-    for room in rooms:
-
-        add_box(
-            fig,
-            room["x"] + 0.05,
-            room["y"] + 0.05,
-            0.12,
-            max(0.01, room["w"] - 0.1),
-            max(0.01, room["h"] - 0.1),
-            0.04,
-            "#E8EDF3"
-        )
-
-    # Сыртқы қабырғалар
-    add_box(fig, 0, 0, 0.12,
-            width, wall_t, wall_h, "#A9B8C9")
-
-    add_box(fig, 0, depth - wall_t, 0.12,
-            width, wall_t, wall_h, "#A9B8C9")
-
-    add_box(fig, 0, 0, 0.12,
-            wall_t, depth, wall_h, "#A9B8C9")
-
-    add_box(fig, width - wall_t, 0, 0.12,
-            wall_t, depth, wall_h, "#A9B8C9")
-
-    # Ішкі қабырғалар
-    columns = 2
-    rows = math.ceil(len(rooms) / columns)
-
-    add_box(
-        fig,
-        width / 2 - wall_t / 2,
-        0,
-        0.12,
-        wall_t,
-        depth,
-        wall_h,
-        "#B5C3D2"
-    )
-
-    for i in range(1, rows):
-
-        y = i * depth / rows
-
-        add_box(
-            fig, 0, y - wall_t / 2, 0.12,
-            width / 2, wall_t, wall_h,
-            "#B5C3D2"
-        )
-
-        add_box(
-            fig, width / 2, y - wall_t / 2, 0.12,
-            width / 2, wall_t, wall_h,
-            "#B5C3D2"
-        )
-
-    # Терезелердің шартты панельдері
-    for room in rooms:
-
-        wx = room["x"] + room["w"] * 0.35
-        wy = room["y"] + room["h"] - 0.10
-
-        add_box(
-            fig,
-            wx, wy, 1.0,
-            room["w"] * 0.30,
-            0.10,
-            1.0,
-            "#62BCEB"
-        )
-
-    # Есіктердің шартты панельдері
-    for room in rooms:
-
-        dx = room["x"] + room["w"] * 0.12
-
-        add_box(
-            fig,
-            dx,
-            room["y"] + 0.05,
-            0.12,
-            min(0.8, room["w"] * 0.3),
-            0.06,
-            2.1,
-            "#A66B32"
-        )
 
     fig.update_layout(
-        title="PlanAI — 3D тұрғын үй моделі",
+        title="PlanAI — 3D үй моделі",
         scene=dict(
             xaxis_title="Ұзындығы (м)",
             yaxis_title="Ені (м)",
             zaxis_title="Биіктігі (м)",
             aspectmode="data"
         ),
-        height=700,
-        margin=dict(l=0, r=0, t=50, b=0)
+        height=650
     )
 
     return fig
 
 
-# =====================================
-# 6. DXF ЭКСПОРТЫ
-# =====================================
+st.subheader("🏢 3D үй моделі")
 
-def create_dxf(width, depth, rooms):
+fig3d = create_3d_model(
+    positions,
+    house_width,
+    house_depth,
+    wall_height
+)
 
+st.plotly_chart(fig3d, use_container_width=True)
+
+# ==========================================
+# 11. EXPORT PNG
+# ==========================================
+
+st.subheader("📥 Жобаны экспорттау")
+
+png_buffer = io.BytesIO()
+fig.savefig(
+    png_buffer,
+    format="png",
+    dpi=300,
+    bbox_inches="tight"
+)
+png_buffer.seek(0)
+
+st.download_button(
+    "🖼️ PNG жүктеу",
+    data=png_buffer,
+    file_name="planai_house_plan.png",
+    mime="image/png"
+)
+
+# ==========================================
+# 12. EXPORT PDF
+# ==========================================
+
+pdf_buffer = io.BytesIO()
+
+fig.savefig(
+    pdf_buffer,
+    format="pdf",
+    bbox_inches="tight"
+)
+pdf_buffer.seek(0)
+
+st.download_button(
+    "📄 PDF жүктеу",
+    data=pdf_buffer,
+    file_name="planai_house_plan.pdf",
+    mime="application/pdf"
+)
+
+# ==========================================
+# 13. EXPORT DXF
+# ==========================================
+
+def create_dxf(positions, width, depth):
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
 
-    layers = {
-        "WALLS": 7,
-        "DOORS": 30,
-        "WINDOWS": 4,
-        "FURNITURE": 3,
-        "TEXT": 2
-    }
-
-    for name, color in layers.items():
-        if name not in doc.layers:
-            doc.layers.new(
-                name,
-                dxfattribs={"color": color}
-            )
-
-    # Сыртқы контур
+    # Сыртқы қабырға
     msp.add_lwpolyline(
         [
             (0, 0),
@@ -529,400 +536,62 @@ def create_dxf(width, depth, rooms):
             (0, depth),
             (0, 0)
         ],
-        dxfattribs={"layer": "WALLS"}
+        close=True,
+        dxfattribs={"layer": "OUTER_WALLS"}
     )
 
-    for room in rooms:
-
+    # Бөлме шекаралары
+    for room in positions:
         x = room["x"]
         y = room["y"]
-        w = room["w"]
-        h = room["h"]
+        l = room["length"]
+        w = room["width"]
 
         msp.add_lwpolyline(
             [
                 (x, y),
-                (x + w, y),
-                (x + w, y + h),
-                (x, y + h),
+                (x + l, y),
+                (x + l, y + w),
+                (x, y + w),
                 (x, y)
             ],
-            dxfattribs={"layer": "WALLS"}
+            close=True,
+            dxfattribs={"layer": "ROOMS"}
         )
 
-        text = msp.add_text(
-            room["name"],
+        msp.add_text(
+            f'{room["name"]} {room["area"]:.1f} m2',
             dxfattribs={
-                "height": 0.3,
-                "layer": "TEXT"
+                "height": 0.2,
+                "insert": (x + 0.2, y + 0.2),
+                "layer": "ROOM_LABELS"
             }
         )
 
-        text.set_placement((x + w / 2, y + h / 2))
-
-        # Есік
-        msp.add_line(
-            (x + 0.2, y),
-            (x + 0.2, y + min(0.85, h * 0.2)),
-            dxfattribs={"layer": "DOORS"}
-        )
-
-        # Терезе
-        msp.add_line(
-            (x + w * 0.35, y + h),
-            (x + w * 0.70, y + h),
-            dxfattribs={"layer": "WINDOWS"}
-        )
-
-        # Жиһаз
-        if "Жатын" in room["name"] or "Қонақ" in room["name"]:
-
-            fx = x + w * 0.25
-            fy = y + h * 0.20
-
-            msp.add_lwpolyline(
-                [
-                    (fx, fy),
-                    (fx + w * 0.40, fy),
-                    (fx + w * 0.40, fy + h * 0.25),
-                    (fx, fy + h * 0.25),
-                    (fx, fy)
-                ],
-                dxfattribs={"layer": "FURNITURE"}
-            )
-
-    # Өлшемдер
-    msp.add_linear_dim(
-        base=(0, -1),
-        p1=(0, 0),
-        p2=(width, 0),
-        dimstyle="Standard"
-    ).render()
-
-    msp.add_linear_dim(
-        base=(-1, 0),
-        p1=(0, 0),
-        p2=(0, depth),
-        angle=90,
-        dimstyle="Standard"
-    ).render()
-
     buffer = io.StringIO()
     doc.write(buffer)
-
     return buffer.getvalue().encode("utf-8")
 
 
-# =====================================
-# 7. PDF ЭКСПОРТЫ
-# =====================================
-
-def create_pdf(fig):
-
-    buffer = io.BytesIO()
-
-    fig.savefig(
-        buffer,
-        format="pdf",
-        bbox_inches="tight"
-    )
-
-    buffer.seek(0)
-
-    return buffer.getvalue()
-
-
-# =====================================
-# 8. PLANAI ИНТЕРФЕЙСІ
-# =====================================
-
-st.title("🏠 PlanAI")
-
-st.caption(
-    "Жасанды интеллект негізіндегі тұрғын үйді жоспарлау көмекшісі"
+dxf_data = create_dxf(
+    positions,
+    house_width,
+    house_depth
 )
 
-st.divider()
-
-st.header("📐 Үй параметрлері")
-
-col1, col2 = st.columns(2)
-
-with col1:
-
-    width = st.number_input(
-        "Үйдің ұзындығы (метр)",
-        min_value=6.0,
-        max_value=30.0,
-        value=12.0,
-        step=0.5
-    )
-
-    depth = st.number_input(
-        "Үйдің ені (метр)",
-        min_value=5.0,
-        max_value=30.0,
-        value=10.0,
-        step=0.5
-    )
-
-    bedrooms = st.selectbox(
-        "Жатын бөлмелер саны",
-        [1, 2, 3, 4, 5],
-        index=1
-    )
-
-with col2:
-
-    family = st.selectbox(
-        "Отбасы мүшелерінің саны",
-        [1, 2, 3, 4, 5, 6, 7]
-    )
-
-    style = st.selectbox(
-        "Интерьер стилі",
-        [
-            "Modern",
-            "Minimalism",
-            "Scandinavian",
-            "Classic"
-        ]
-    )
-
-    budget = st.selectbox(
-        "Бюджет",
-        ["Эконом", "Орташа", "Премиум"]
-    )
-
-wishes = st.text_area(
-    "Қосымша талаптарыңыз",
-    placeholder=(
-        "Мысалы: үлкен асүй, гараж, "
-        "кабинет, екі жуынатын бөлме..."
-    )
+st.download_button(
+    "📐 DXF жүктеу (AutoCAD)",
+    data=dxf_data,
+    file_name="planai_house_plan.dxf",
+    mime="application/dxf"
 )
 
-st.info(
-    f"Жобаның жалпы ауданы: {width * depth:.1f} м²"
-)
-
-st.divider()
-
-
-# =====================================
-# 9. ЖОБАНЫ ЖАСАУ
-# =====================================
-
-if st.button(
-    "✨ AI АРҚЫЛЫ ҮЙ ЖОБАСЫН ЖАСАУ",
-    use_container_width=True
-):
-
-    try:
-
-        with st.spinner(
-            "Gemini AI үй талаптарын талдап жатыр..."
-        ):
-
-            extra_rooms, explanation = generate_ai_plan(
-                width,
-                depth,
-                bedrooms,
-                family,
-                style,
-                budget,
-                wishes
-            )
-
-            rooms = create_rooms(
-                width,
-                depth,
-                bedrooms,
-                extra_rooms
-            )
-
-            st.session_state["rooms"] = rooms
-            st.session_state["width"] = width
-            st.session_state["depth"] = depth
-            st.session_state["style"] = style
-            st.session_state["bedrooms"] = bedrooms
-            st.session_state["family"] = family
-            st.session_state["budget"] = budget
-            st.session_state["ai_explanation"] = explanation
-            st.session_state["extra_rooms"] = extra_rooms
-
-        st.success("AI жоспарды дайындады!")
-
-    except Exception as e:
-
-        st.error(f"Жоба жасау кезінде қате пайда болды: {e}")
-
-
-# =====================================
-# 10. НӘТИЖЕЛЕР
-# =====================================
-
-if "rooms" in st.session_state:
-
-    rooms = st.session_state["rooms"]
-    width = st.session_state["width"]
-    depth = st.session_state["depth"]
-
-    st.success("Үйдің бастапқы жоспары жасалды!")
-
-    st.subheader("🤖 Gemini AI ұсынысы")
-
-    st.write(
-        st.session_state.get(
-            "ai_explanation",
-            "AI түсіндірмесі жоқ."
-        )
-    )
-
-    if st.session_state.get("extra_rooms"):
-        st.write(
-            "**Қосылған бөлмелер:** "
-            + ", ".join(st.session_state["extra_rooms"])
-        )
-
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "📐 2D жоспар",
-            "🏠 3D модель",
-            "📥 Экспорт"
-        ]
-    )
-
-    # 2D
-    with tab1:
-
-        st.subheader("2D архитектуралық жоспар")
-
-        fig2d = create_2d(
-            width,
-            depth,
-            rooms
-        )
-
-        st.pyplot(fig2d)
-
-        plt.close(fig2d)
-
-    # 3D
-    with tab2:
-
-        st.subheader("3D тұрғын үй моделі")
-
-        fig3d = create_3d(
-            width,
-            depth,
-            rooms
-        )
-
-        st.plotly_chart(
-            fig3d,
-            use_container_width=True
-        )
-
-    # ЭКСПОРТ
-    with tab3:
-
-        st.subheader("Жоба файлдарын жүктеу")
-
-        fig_export = create_2d(
-            width,
-            depth,
-            rooms
-        )
-
-        png_buffer = io.BytesIO()
-
-        fig_export.savefig(
-            png_buffer,
-            format="png",
-            dpi=200,
-            bbox_inches="tight"
-        )
-
-        png_buffer.seek(0)
-
-        st.download_button(
-            "🖼️ PNG жүктеу",
-            data=png_buffer.getvalue(),
-            file_name="PlanAI_2D.png",
-            mime="image/png",
-            use_container_width=True
-        )
-
-        st.download_button(
-            "📄 PDF жүктеу",
-            data=create_pdf(fig_export),
-            file_name="PlanAI_Project.pdf",
-            mime="application/pdf",
-            use_container_width=True
-        )
-
-        dxf_data = create_dxf(
-            width,
-            depth,
-            rooms
-        )
-
-        st.download_button(
-            "📐 DXF жүктеу (AutoCAD)",
-            data=dxf_data,
-            file_name="PlanAI_Project.dxf",
-            mime="application/dxf",
-            use_container_width=True
-        )
-
-        plt.close(fig_export)
-
-    st.divider()
-
-    # Жоба сипаттамасы
-    st.subheader("📋 Жоба сипаттамасы")
-
-    st.write(f"Үй ауданы: {width * depth:.1f} м²")
-    st.write(f"Үй ұзындығы: {width} м")
-    st.write(f"Үй ені: {depth} м")
-    st.write(
-        f"Жатын бөлмелер: {st.session_state['bedrooms']}"
-    )
-    st.write(
-        f"Отбасы мүшелері: {st.session_state['family']}"
-    )
-    st.write(
-        f"Интерьер стилі: {st.session_state['style']}"
-    )
-    st.write(
-        f"Бюджет: {st.session_state['budget']}"
-    )
-
-    st.write("### Бөлмелер тізімі")
-
-    for room in rooms:
-
-        st.write(
-            f"- {room['name']}: "
-            f"{room['w']:.1f} × {room['h']:.1f} м"
-        )
-
-else:
-
-    st.info(
-        "Үй параметрлерін енгізіп, "
-        "«AI АРҚЫЛЫ ҮЙ ЖОБАСЫН ЖАСАУ» "
-        "батырмасын басыңыз."
-    )
-
-
-# =====================================
-# 11. FOOTER
-# =====================================
+# ==========================================
+# 14. FOOTER
+# ==========================================
 
 st.divider()
 
 st.caption(
-    "PlanAI © 2026 | Smart Housing Assistant"
+    "PlanAI © 2026 | AI House Planning Prototype"
 )
