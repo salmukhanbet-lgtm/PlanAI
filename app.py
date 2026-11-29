@@ -8,15 +8,14 @@ import ezdxf
 import io
 import json
 import re
-import math
 
 from google import genai
 from streamlit_drawable_canvas import st_canvas
 
 
-# =========================================================
+# =====================================================
 # 1. БЕТ БАПТАУЛАРЫ
-# =========================================================
+# =====================================================
 
 st.set_page_config(
     page_title="PlanAI — Үй жобалау",
@@ -25,12 +24,12 @@ st.set_page_config(
 )
 
 st.title("🏠 PlanAI")
-st.caption("AI көмегімен үй жоспарын жасау және өңдеу платформасы")
+st.caption("AI көмегімен үй жоспарын жобалау платформасы")
 
 
-# =========================================================
+# =====================================================
 # 2. БАСТАПҚЫ БӨЛМЕЛЕР
-# =========================================================
+# =====================================================
 
 DEFAULT_ROOMS = [
     {"Бөлме": "Қонақ бөлме", "Ұзындығы": 5.0, "Ені": 4.0, "X": 0.0, "Y": 0.0},
@@ -49,10 +48,8 @@ COLORS = [
     "#E4DFEC",
     "#DDEBF7",
     "#F4CCCC",
-    "#D9EAD3",
-    "#EADCF8",
+    "#D9EAD3"
 ]
-
 
 if "rooms" not in st.session_state:
     st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
@@ -60,23 +57,19 @@ if "rooms" not in st.session_state:
 if "canvas_version" not in st.session_state:
     st.session_state.canvas_version = 0
 
-if "last_canvas_signature" not in st.session_state:
-    st.session_state.last_canvas_signature = None
 
-
-# =========================================================
-# 3. КӨМЕКШІ ФУНКЦИЯЛАР
-# =========================================================
+# =====================================================
+# 3. ДЕРЕКТЕРДІ ТЕКСЕРУ
+# =====================================================
 
 def clean_rooms(df):
-    """Кестедегі деректерді тексеру және санға айналдыру."""
     df = df.copy()
 
     required = ["Бөлме", "Ұзындығы", "Ені", "X", "Y"]
 
     for col in required:
         if col not in df.columns:
-            raise ValueError(f"Кестеде '{col}' бағаны жоқ.")
+            raise ValueError(f"{col} бағаны табылмады.")
 
     df["Бөлме"] = df["Бөлме"].fillna("Бөлме").astype(str)
 
@@ -84,22 +77,21 @@ def clean_rooms(df):
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
     if df[["Ұзындығы", "Ені", "X", "Y"]].isna().any().any():
-        raise ValueError("Өлшемдер мен координаттар тек сан болуы керек.")
+        raise ValueError("Өлшемдер мен координаттар сан болуы керек.")
 
     if (df["Ұзындығы"] <= 0).any() or (df["Ені"] <= 0).any():
-        raise ValueError("Бөлме ұзындығы мен ені 0-ден үлкен болуы керек.")
+        raise ValueError("Бөлме өлшемдері нөлден үлкен болуы керек.")
 
     if (df["Ұзындығы"] > 30).any() or (df["Ені"] > 30).any():
         raise ValueError("Бөлме өлшемі 30 метрден аспауы керек.")
 
     if (df["X"] < 0).any() or (df["Y"] < 0).any():
-        raise ValueError("X және Y координаттары теріс болмауы керек.")
+        raise ValueError("X және Y теріс болмауы керек.")
 
-    return df
+    return df.reset_index(drop=True)
 
 
 def arrange_rooms(df, max_width=12):
-    """Бөлмелерді бастапқыда қатарларға орналастыру."""
     df = df.copy()
 
     x = 0.0
@@ -124,8 +116,13 @@ def arrange_rooms(df, max_width=12):
     return df
 
 
+def get_house_size(df):
+    max_x = (df["X"] + df["Ұзындығы"]).max()
+    max_y = (df["Y"] + df["Ені"]).max()
+    return float(max_x), float(max_y)
+
+
 def check_collisions(df):
-    """Бөлмелердің бір-бірімен қабаттасуын тексеру."""
     collisions = []
 
     for i in range(len(df)):
@@ -151,17 +148,12 @@ def check_collisions(df):
     return collisions
 
 
-def get_house_size(df):
-    max_x = (df["X"] + df["Ұзындығы"]).max()
-    max_y = (df["Y"] + df["Ені"]).max()
-    return float(max_x), float(max_y)
-
-
-# =========================================================
-# 4. GEMINI AI
-# =========================================================
+# =====================================================
+# 4. GEMINI AI — БӨЛМЕ ӨЛШЕМДЕРІН ҰСЫНУ
+# =====================================================
 
 def generate_ai_rooms(prompt, api_key):
+
     client = genai.Client(api_key=api_key)
 
     instruction = f"""
@@ -190,21 +182,28 @@ JSON құрылымы:
 - Өлшемдер метрмен беріледі.
 - Ұзындығы мен ені 1.5 пен 12 метр аралығында болсын.
 - Бөлме атаулары қазақ тілінде болсын.
-- Нақты және өмірде қолдануға болатын өлшемдерді ұсын.
+- Өмірде қолдануға болатын өлшемдерді ұсын.
 - X және Y координаттарын қоспа.
 """
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=instruction
     )
 
-    text = response.text.strip()
-    text = re.sub(r"^```json\s*", "", text)
-    text = re.sub(r"^```\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
+    if not response.text:
+        raise ValueError("AI бос жауап қайтарды.")
 
-    data = json.loads(text)
+    answer = response.text.strip()
+
+    answer = re.sub(r"^```json\s*", "", answer)
+    answer = re.sub(r"^```\s*", "", answer)
+    answer = re.sub(r"\s*```$", "", answer)
+
+    data = json.loads(answer)
+
+    if "rooms" not in data:
+        raise ValueError("AI жауабында rooms тізімі жоқ.")
 
     rooms = []
 
@@ -218,7 +217,7 @@ JSON құрылымы:
         })
 
     if not 1 <= len(rooms) <= 12:
-        raise ValueError("AI 1-12 бөлме аралығында ұсынуы керек.")
+        raise ValueError("Бөлмелер саны 1 мен 12 аралығында болуы керек.")
 
     df = pd.DataFrame(rooms)
     df = clean_rooms(df)
@@ -227,16 +226,18 @@ JSON құрылымы:
     return df
 
 
-# =========================================================
+# =====================================================
 # 5. 2D ЖОСПАР
-# =========================================================
+# =====================================================
 
 def create_2d_plot(df):
+
     max_x, max_y = get_house_size(df)
 
     fig, ax = plt.subplots(figsize=(12, 8))
 
-    for i, (_, room) in enumerate(df.iterrows()):
+    for i, room in df.iterrows():
+
         x = room["X"]
         y = room["Y"]
         length = room["Ұзындығы"]
@@ -273,16 +274,17 @@ def create_2d_plot(df):
     return fig
 
 
-# =========================================================
+# =====================================================
 # 6. 3D ЖОСПАР
-# =========================================================
+# =====================================================
 
 def create_3d_plot(df):
-    fig = go.Figure()
 
+    fig = go.Figure()
     wall_height = 2.8
 
     for _, room in df.iterrows():
+
         x = float(room["X"])
         y = float(room["Y"])
         length = float(room["Ұзындығы"])
@@ -299,7 +301,7 @@ def create_3d_plot(df):
             (x, y, wall_height),
             (x2, y, wall_height),
             (x2, y2, wall_height),
-            (x, y2, wall_height),
+            (x, y2, wall_height)
         ]
 
         edges = [
@@ -325,7 +327,6 @@ def create_3d_plot(df):
             z=[wall_height + 0.15],
             mode="text",
             text=[room["Бөлме"]],
-            textposition="top center",
             showlegend=False
         ))
 
@@ -344,21 +345,20 @@ def create_3d_plot(df):
     return fig
 
 
-# =========================================================
+# =====================================================
 # 7. DXF ЭКСПОРТЫ
-# =========================================================
+# =====================================================
 
 def create_dxf(df):
+
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
 
-    if "ROOMS" not in doc.layers:
-        doc.layers.new("ROOMS", dxfattribs={"color": 7})
-
-    if "TEXT" not in doc.layers:
-        doc.layers.new("TEXT", dxfattribs={"color": 2})
+    doc.layers.new("ROOMS", dxfattribs={"color": 7})
+    doc.layers.new("TEXT", dxfattribs={"color": 2})
 
     for _, room in df.iterrows():
+
         x = float(room["X"])
         y = float(room["Y"])
         length = float(room["Ұзындығы"])
@@ -368,8 +368,7 @@ def create_dxf(df):
             (x, y),
             (x + length, y),
             (x + length, y + width),
-            (x, y + width),
-            (x, y)
+            (x, y + width)
         ]
 
         msp.add_lwpolyline(
@@ -389,28 +388,27 @@ def create_dxf(df):
 
     buffer = io.StringIO()
     doc.write(buffer)
+
     return buffer.getvalue().encode("utf-8")
 
 
-# =========================================================
-# 8. БАСҚАРУ ПАНЕЛІ
-# =========================================================
+# =====================================================
+# 8. SIDEBAR — AI БАСҚАРУ
+# =====================================================
 
 st.sidebar.header("⚙️ Жоба параметрлері")
 
 st.sidebar.info(
     "AI бөлме өлшемдерін ұсынады. "
-    "Кейін өлшемдерді кестеден, ал бөлме орнын 2D редактордан өзгертуге болады."
+    "Сен оларды өзгертіп, бөлмелерді жоспарға орналастыра аласың."
 )
-
-api_key = None
 
 try:
     api_key = st.secrets.get("GEMINI_API_KEY")
 except Exception:
     api_key = None
 
-st.sidebar.subheader("🤖 AI арқылы жоспар құру")
+st.sidebar.subheader("🤖 AI арқылы жоспар жасау")
 
 ai_prompt = st.sidebar.text_area(
     "Қандай үй қажет?",
@@ -418,19 +416,22 @@ ai_prompt = st.sidebar.text_area(
 )
 
 if st.sidebar.button("✨ AI жоспар ұсынсын", use_container_width=True):
+
     if not api_key:
         st.sidebar.error(
             "GEMINI_API_KEY табылмады. "
             "Streamlit Cloud → Settings → Secrets бөлімін тексер."
         )
+
     else:
         try:
             with st.spinner("AI үй жоспарын дайындап жатыр..."):
+
                 new_df = generate_ai_rooms(ai_prompt, api_key)
 
             st.session_state.rooms = new_df
             st.session_state.canvas_version += 1
-            st.session_state.last_canvas_signature = None
+
             st.sidebar.success("AI жаңа жоспар дайындады!")
             st.rerun()
 
@@ -438,15 +439,14 @@ if st.sidebar.button("✨ AI жоспар ұсынсын", use_container_width=T
             st.sidebar.error(f"AI қатесі: {e}")
 
 
-# =========================================================
-# 9. БӨЛМЕЛЕР КЕСТЕСІ
-# =========================================================
+# =====================================================
+# 9. БӨЛМЕ ӨЛШЕМДЕРІН ӨЗГЕРТУ
+# =====================================================
 
 st.subheader("📐 1. Бөлме өлшемдерін өзгерту")
 
 st.write(
-    "Ұзындық пен енді, сондай-ақ X және Y координаттарын "
-    "осы кестеден өзгерте аласың."
+    "Кестедегі бөлме атауын, ұзындығын, енін және координаттарын өзгерте аласың."
 )
 
 edited_df = st.data_editor(
@@ -467,64 +467,60 @@ edited_df = st.data_editor(
         ),
         "Y": st.column_config.NumberColumn(
             "Y координатасы (м)", min_value=0.0, step=0.1
-        ),
+        )
     }
 )
 
-col_save, col_reset = st.columns(2)
+col1, col2 = st.columns(2)
 
-with col_save:
-    if st.button("💾 Кестедегі өзгерістерді сақтау", use_container_width=True):
+with col1:
+    if st.button("💾 Өзгерістерді сақтау", use_container_width=True):
         try:
             st.session_state.rooms = clean_rooms(edited_df)
             st.session_state.canvas_version += 1
-            st.session_state.last_canvas_signature = None
             st.success("Өзгерістер сақталды.")
             st.rerun()
         except Exception as e:
             st.error(str(e))
 
-with col_reset:
+with col2:
     if st.button("↩️ Бастапқы жоспарға қайту", use_container_width=True):
         st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
         st.session_state.canvas_version += 1
-        st.session_state.last_canvas_signature = None
         st.rerun()
 
 
-# =========================================================
-# 10. ҚАБАТТАСУДЫ ТЕКСЕРУ
-# =========================================================
+# =====================================================
+# 10. ЖОСПАРДЫ ТЕКСЕРУ
+# =====================================================
 
 try:
     current_df = clean_rooms(st.session_state.rooms)
 except Exception as e:
-    st.error(f"Жоспар деректерінде қате: {e}")
+    st.error(f"Жоспар қатесі: {e}")
     st.stop()
 
 collisions = check_collisions(current_df)
 
 if collisions:
     st.warning(
-        "Бөлмелер бір-бірімен қабаттасып тұр: "
-        + "; ".join(collisions)
+        "Бөлмелер қабаттасып тұр: " + "; ".join(collisions)
     )
 else:
-    st.success("Бөлмелердің координаттары бойынша қабаттасу анықталған жоқ.")
+    st.success("Бөлмелер бір-бірімен қабаттаспаған.")
 
 
-# =========================================================
-# 11. 2D DRAG & DROP РЕДАКТОРЫ
-# =========================================================
+# =====================================================
+# 11. 2D БӨЛМЕЛЕРДІ ЖЫЛЖЫТУ
+# =====================================================
 
 st.divider()
 st.subheader("🖱️ 2. Бөлмелерді 2D жоспарда жылжыту")
 
 st.write(
-    "Төмендегі редакторда бөлме тіктөртбұрыштарын таңда. "
-    "Редактордың құралдар тақтасындағы өңдеу режимін қосып, "
-    "бөлмені сүйреп жылжыт немесе бұрышынан тартып өлшемін өзгерт. "
-    "Өзгерістерді кестеге енгізу үшін төмендегі батырманы бас."
+    "Редактордың құралдар тақтасындағы өңдеу режимін қос. "
+    "Бөлмені сүйреп жылжыт немесе бұрышынан тартып өлшемін өзгерт. "
+    "Содан кейін төмендегі батырманы бас."
 )
 
 current_df = clean_rooms(st.session_state.rooms)
@@ -541,7 +537,8 @@ scale = min(
 
 objects = []
 
-for i, (_, room) in enumerate(current_df.iterrows()):
+for i, room in current_df.iterrows():
+
     length = float(room["Ұзындығы"])
     width = float(room["Ені"])
     x = float(room["X"])
@@ -587,37 +584,41 @@ canvas_result = st_canvas(
     key=f"plan_canvas_{st.session_state.canvas_version}"
 )
 
-st.caption(
-    "Ескерту: бөлмелердің реті өзгертілмеген жағдайда редактордағы "
-    "тіктөртбұрыштар бастапқы кестедегі бөлмелерге сәйкес келеді."
-)
+if st.button("📍 2D редактордағы өзгерістерді қолдану"):
 
-if st.button("📍 2D редактордағы орындарды кестеге қолдану"):
     try:
         if canvas_result.json_data is None:
-            st.error("Редактор деректері әлі дайын емес. Қайта байқап көр.")
+            st.error("Редактор деректері дайын емес.")
+
         else:
             canvas_objects = canvas_result.json_data.get("objects", [])
 
             if len(canvas_objects) != len(current_df):
                 st.error(
-                    "Редактордағы бөлмелер саны кестедегі бөлмелер санымен "
-                    "сәйкес емес. Бөлмелерді қосу немесе жоюды кестеден жаса."
+                    "Редактордағы бөлмелер саны кестедегі санмен "
+                    "сәйкес келмейді. Бөлмелерді кестеден қос немесе жой."
                 )
+
             else:
                 updated = current_df.copy()
 
                 for i, obj in enumerate(canvas_objects):
+
                     left = float(obj.get("left", 40))
                     top = float(obj.get("top", 40))
-                    width_px = float(obj.get("width", 1)) * float(
-                        obj.get("scaleX", 1)
+
+                    width_px = (
+                        float(obj.get("width", 1))
+                        * float(obj.get("scaleX", 1))
                     )
-                    height_px = float(obj.get("height", 1)) * float(
-                        obj.get("scaleY", 1)
+
+                    height_px = (
+                        float(obj.get("height", 1))
+                        * float(obj.get("scaleY", 1))
                     )
 
                     new_x = max(0, (left - 40) / scale)
+
                     new_y = max(
                         0,
                         (canvas_height - 40 - top - height_px) / scale
@@ -626,31 +627,27 @@ if st.button("📍 2D редактордағы орындарды кестеге
                     new_length = width_px / scale
                     new_width = height_px / scale
 
-                    updated.loc[updated.index[i], "X"] = round(new_x, 2)
-                    updated.loc[updated.index[i], "Y"] = round(new_y, 2)
-                    updated.loc[updated.index[i], "Ұзындығы"] = round(
-                        new_length, 2
-                    )
-                    updated.loc[updated.index[i], "Ені"] = round(
-                        new_width, 2
-                    )
+                    updated.loc[i, "X"] = round(new_x, 2)
+                    updated.loc[i, "Y"] = round(new_y, 2)
+                    updated.loc[i, "Ұзындығы"] = round(new_length, 2)
+                    updated.loc[i, "Ені"] = round(new_width, 2)
 
                 st.session_state.rooms = clean_rooms(updated)
                 st.session_state.canvas_version += 1
-                st.session_state.last_canvas_signature = None
-                st.success("2D редактордағы өзгерістер кестеге енгізілді.")
+
+                st.success("2D өзгерістер кестеге енгізілді.")
                 st.rerun()
 
     except Exception as e:
-        st.error(f"Редактор өзгерістерін қолдану қатесі: {e}")
+        st.error(f"Редактор қатесі: {e}")
 
 
-# =========================================================
+# =====================================================
 # 12. 2D ЖӘНЕ 3D КӨРІНІС
-# =========================================================
+# =====================================================
 
 st.divider()
-st.subheader("🏗️ 3. Үй жоспарының көрінісі")
+st.subheader("🏗️ 3. Үй жоспары")
 
 current_df = clean_rooms(st.session_state.rooms)
 
@@ -659,21 +656,24 @@ tab2d, tab3d = st.tabs(["📐 2D жоспар", "🏠 3D көрініс"])
 with tab2d:
     fig2d = create_2d_plot(current_df)
     st.pyplot(fig2d, use_container_width=True)
+    plt.close(fig2d)
 
 with tab3d:
     fig3d = create_3d_plot(current_df)
     st.plotly_chart(fig3d, use_container_width=True)
 
 
-# =========================================================
+# =====================================================
 # 13. ЖОБА АҚПАРАТЫ
-# =========================================================
+# =====================================================
 
 st.divider()
-st.subheader("📊 4. Жоба туралы ақпарат")
+st.subheader("📊 4. Жоба статистикасы")
 
 current_df = clean_rooms(st.session_state.rooms)
+
 max_x, max_y = get_house_size(current_df)
+
 total_area = (
     current_df["Ұзындығы"] * current_df["Ені"]
 ).sum()
@@ -682,12 +682,12 @@ c1, c2, c3 = st.columns(3)
 
 c1.metric("Бөлме саны", len(current_df))
 c2.metric("Бөлмелер ауданы", f"{total_area:.2f} м²")
-c3.metric("Жоспардың сыртқы өлшемі", f"{max_x:.1f} × {max_y:.1f} м")
+c3.metric("Жоспар өлшемі", f"{max_x:.1f} × {max_y:.1f} м")
 
 
-# =========================================================
-# 14. ЭКСПОРТ
-# =========================================================
+# =====================================================
+# 14. PNG / PDF / DXF ЭКСПОРТ
+# =====================================================
 
 st.divider()
 st.subheader("📥 5. Жобаны жүктеу")
@@ -697,20 +697,24 @@ current_df = clean_rooms(st.session_state.rooms)
 fig_export = create_2d_plot(current_df)
 
 png_buffer = io.BytesIO()
+
 fig_export.savefig(
     png_buffer,
     format="png",
     dpi=200,
     bbox_inches="tight"
 )
+
 png_buffer.seek(0)
 
 pdf_buffer = io.BytesIO()
+
 fig_export.savefig(
     pdf_buffer,
     format="pdf",
     bbox_inches="tight"
 )
+
 pdf_buffer.seek(0)
 
 dxf_data = create_dxf(current_df)
@@ -746,11 +750,15 @@ with d3:
 
 plt.close(fig_export)
 
+
+# =====================================================
+# 15. ТӨМЕНГІ АҚПАРАТ
+# =====================================================
+
 st.divider()
+
 st.caption(
     "PlanAI — үй жоспарын бастапқы жобалау прототипі. "
-    "Бұл нұсқада бөлме контурлары көрсетіледі; "
-    "есік-терезе ойықтары, қабырға қалыңдығы және құрылымдық "
-    "есептер кәсіби құрылыс жобасының орнына жүрмейді."
+    "Қазіргі DXF файлында бөлме контурлары мен атаулары ғана бар. "
+    "Бұл толық құрылыс-жобалау құжаты емес."
 )
-
