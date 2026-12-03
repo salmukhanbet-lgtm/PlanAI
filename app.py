@@ -1328,8 +1328,72 @@ tab_2d, tab_3d = st.tabs([
 
 with tab_2d:
     st.caption(
-        "Жасыл сызық — есік. Көк сызық — терезе."
+        "Жасыл сызық — есік. Көк сызық — терезе. Төмендегі басқару арқылы бөлмені 2D жоспарда қолмен жылжытуға болады."
     )
+
+    # ҚОЛМЕН ОРНАЛАСТЫРУ: бөлмені таңдап, X/Y координаталарын өзгерту
+    with st.expander("🖱️ Бөлмені 2D жоспарда қолмен жылжыту", expanded=True):
+        if not current_rooms.empty:
+            room_names = current_rooms["Бөлме"].astype(str).tolist()
+            selected_room_name = st.selectbox(
+                "Жылжытылатын бөлме",
+                room_names,
+                key=f"move_room_select_{st.session_state.version}"
+            )
+            selected_idx = current_rooms.index[
+                current_rooms["Бөлме"].astype(str) == selected_room_name
+            ][0]
+            selected_room = current_rooms.loc[selected_idx]
+            move_col1, move_col2, move_col3 = st.columns(3)
+            with move_col1:
+                new_x = st.number_input(
+                    "Жаңа X координатасы (м)",
+                    min_value=0.0,
+                    max_value=max(0.0, float(house_length) - float(selected_room["Ұзындығы"])),
+                    value=min(float(selected_room["X"]), max(0.0, float(house_length) - float(selected_room["Ұзындығы"]))),
+                    step=0.1,
+                    key=f"move_x_{st.session_state.version}_{selected_room_name}"
+                )
+            with move_col2:
+                new_y = st.number_input(
+                    "Жаңа Y координатасы (м)",
+                    min_value=0.0,
+                    max_value=max(0.0, float(house_width) - float(selected_room["Ені"])),
+                    value=min(float(selected_room["Y"]), max(0.0, float(house_width) - float(selected_room["Ені"]))),
+                    step=0.1,
+                    key=f"move_y_{st.session_state.version}_{selected_room_name}"
+                )
+            with move_col3:
+                st.metric("Бөлме ауданы", f"{float(selected_room['Ұзындығы']) * float(selected_room['Ені']):.2f} м²")
+
+            if st.button("↔️ Таңдалған бөлмені жылжыту", key=f"move_room_btn_{st.session_state.version}", use_container_width=True):
+                candidate = current_rooms.copy()
+                candidate.loc[selected_idx, "X"] = float(new_x)
+                candidate.loc[selected_idx, "Y"] = float(new_y)
+                moved = candidate.loc[selected_idx]
+                if (float(new_x) + float(moved["Ұзындығы"]) > float(house_length) + 0.001 or
+                    float(new_y) + float(moved["Ені"]) > float(house_width) + 0.001):
+                    st.error("Бөлме үйдің сыртқы шекарасынан шығып кетеді.")
+                else:
+                    overlaps = []
+                    for other_idx, other in candidate.iterrows():
+                        if other_idx == selected_idx:
+                            continue
+                        overlap_x = (float(new_x) < float(other["X"]) + float(other["Ұзындығы"]) - 0.001 and
+                                     float(new_x) + float(moved["Ұзындығы"]) > float(other["X"]) + 0.001)
+                        overlap_y = (float(new_y) < float(other["Y"]) + float(other["Ені"]) - 0.001 and
+                                     float(new_y) + float(moved["Ені"]) > float(other["Y"]) + 0.001)
+                        if overlap_x and overlap_y:
+                            overlaps.append(str(other["Бөлме"]))
+                    if overlaps:
+                        st.error("Бұл орын басқа бөлмемен қабаттасады: " + ", ".join(overlaps))
+                    else:
+                        st.session_state.rooms = clean_rooms(candidate)
+                        st.session_state.version += 1
+                        st.success(f"{selected_room_name} бөлмесі жаңа орынға жылжытылды.")
+                        st.rerun()
+        else:
+            st.info("Жылжыту үшін алдымен бөлме қосыңыз.")
 
     fig_2d = create_2d_plot(
         current_rooms,
@@ -1493,3 +1557,4 @@ st.markdown(
     Нақты құрылыс алдында жобаны инженер тексеруі керек.
     """
 )
+
