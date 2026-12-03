@@ -147,151 +147,137 @@ def check_collisions(df):
     return collisions
 
 
-def snap_rooms(df, grid=0.1, tolerance=0.25):
-    """
-    Бөлмелерді 0.1 м торға және жақын бөлме шекараларына туралайды.
-    Бөлме өлшемдерін өзгертпейді және мүмкіндігінше қабаттасуды болдырмайды.
+def snap_rooms(df, grid=0.1, tolerance=0.30, passes=3):
+    """Бөлмелерді 10 см торға және жақын бөлме қабырғаларына түйістіреді.
+
+    Бөлме өлшемдерін өзгертпейді. Қабаттасатын орынға жылжытпайды.
+    Егер жақын қабырға табылмаса, бастапқы координатаны сақтайды.
     """
     result = df.copy().reset_index(drop=True)
+    eps = 1e-6
 
-    def overlaps(x1, y1, length1, width1, other):
-        eps = 1e-6
+    def has_overlap(x, y, length, width, other):
+        ox = float(other["X"])
+        oy = float(other["Y"])
+        olen = float(other["Ұзындығы"])
+        owid = float(other["Ені"])
         return (
-            x1 < float(other["X"]) + float(other["Ұзындығы"]) - eps
-            and x1 + length1 > float(other["X"]) + eps
-            and y1 < float(other["Y"]) + float(other["Ені"]) - eps
-            and y1 + width1 > float(other["Y"]) + eps
+            x < ox + olen - eps
+            and x + length > ox + eps
+            and y < oy + owid - eps
+            and y + width > oy + eps
         )
 
-    for i in range(len(result)):
-        room = result.iloc[i]
-        raw_x = float(room["X"])
-        raw_y = float(room["Y"])
-        length = float(room["Ұзындығы"])
-        width = float(room["Ені"])
+    def shares_wall(x, y, length, width, other):
+        ox = float(other["X"])
+        oy = float(other["Y"])
+        olen = float(other["Ұзындығы"])
+        owid = float(other["Ені"])
+        vertical_overlap = min(y + width, oy + owid) - max(y, oy) > eps
+        horizontal_overlap = min(x + length, ox + olen) - max(x, ox) > eps
+        touch_vertical = abs(x - (ox + olen)) < eps or abs(x + length - ox) < eps
+        touch_horizontal = abs(y - (oy + owid)) < eps or abs(y + width - oy) < eps
+        return (touch_vertical and vertical_overlap) or (touch_horizontal and horizontal_overlap)
 
-        grid_x = round(raw_x / grid) * grid
-        grid_y = round(raw_y / grid) * grid
+    for _ in range(max(1, passes)):
+        changed = False
 
-        x_candidates = {grid_x}
-        y_candidates = {grid_y}
+        for i in range(len(result)):
+            room = result.iloc[i]
+            raw_x = float(room["X"])
+            raw_y = float(room["Y"])
+            length = float(room["Ұзындығы"])
+            width = float(room["Ені"])
 
-        for j in range(len(result)):
-            if i == j:
-                continue
+            x_candidates = {raw_x, round(raw_x / grid) * grid}
+            y_candidates = {raw_y, round(raw_y / grid) * grid}
 
-            other = result.iloc[j]
-            ox = float(other["X"])
-            oy = float(other["Y"])
-            olen = float(other["Ұзындығы"])
-            owid = float(other["Ені"])
+            for j in range(len(result)):
+                if i == j:
+                    continue
 
-            possible_x = [
-                ox,
-                ox + olen,
-                ox - length,
-                ox + olen - length
-            ]
+                other = result.iloc[j]
+                ox = float(other["X"])
+                oy = float(other["Y"])
+                olen = float(other["Ұзындығы"])
+                owid = float(other["Ені"])
 
-            possible_y = [
-                oy,
-                oy + owid,
-                oy - width,
-                oy + owid - width
-            ]
+                for candidate_x in (ox + olen, ox - length):
+                    if abs(candidate_x - raw_x) <= tolerance:
+                        x_candidates.add(max(0.0, candidate_x))
 
-            for value in possible_x:
-                if abs(value - raw_x) <= tolerance:
-                    x_candidates.add(max(0.0, value))
+                for candidate_y in (oy + owid, oy - width):
+                    if abs(candidate_y - raw_y) <= tolerance:
+                        y_candidates.add(max(0.0, candidate_y))
 
-            for value in possible_y:
-                if abs(value - raw_y) <= tolerance:
-                    y_candidates.add(max(0.0, value))
+            valid = []
 
-        valid_options = []
-
-        for candidate_x in x_candidates:
-            for candidate_y in y_candidates:
-                has_overlap = False
-
-                for j in range(len(result)):
-                    if i == j:
+            for candidate_x in x_candidates:
+                for candidate_y in y_candidates:
+                    if candidate_x < 0 or candidate_y < 0:
                         continue
 
-                    if overlaps(
-                        candidate_x,
-                        candidate_y,
-                        length,
-                        width,
-                        result.iloc[j]
-                    ):
-                        has_overlap = True
-                        break
+                    if abs(candidate_x - raw_x) > tolerance + eps:
+                        continue
 
-                if not has_overlap:
-                    distance = (
+                    if abs(candidate_y - raw_y) > tolerance + eps:
+                        continue
+
+                    others = [
+                        result.iloc[j]
+                        for j in range(len(result))
+                        if j != i
+                    ]
+
+                    if any(
+                        has_overlap(
+                            candidate_x,
+                            candidate_y,
+                            length,
+                            width,
+                            other
+                        )
+                        for other in others
+                    ):
+                        continue
+
+                    joined = any(
+                        shares_wall(
+                            candidate_x,
+                            candidate_y,
+                            length,
+                            width,
+                            other
+                        )
+                        for other in others
+                    )
+
+                    movement = (
                         (candidate_x - raw_x) ** 2
                         + (candidate_y - raw_y) ** 2
                     )
 
-                    makes_shared_wall = False
+                    valid.append((
+                        0 if joined else 1,
+                        movement,
+                        candidate_x,
+                        candidate_y
+                    ))
 
-                    for j in range(len(result)):
-                        if i == j:
-                            continue
+            if valid:
+                _, _, best_x, best_y = min(
+                    valid,
+                    key=lambda item: (item[0], item[1])
+                )
 
-                        other = result.iloc[j]
+                if abs(best_x - raw_x) > eps or abs(best_y - raw_y) > eps:
+                    changed = True
 
-                        ox = float(other["X"])
-                        oy = float(other["Y"])
-                        olen = float(other["Ұзындығы"])
-                        owid = float(other["Ені"])
+                result.at[i, "X"] = round(best_x, 3)
+                result.at[i, "Y"] = round(best_y, 3)
 
-                        vertical_overlap = (
-                            candidate_y < oy + owid - 1e-6
-                            and candidate_y + width > oy + 1e-6
-                        )
-
-                        horizontal_overlap = (
-                            candidate_x < ox + olen - 1e-6
-                            and candidate_x + length > ox + 1e-6
-                        )
-
-                        touches_x = (
-                            abs(candidate_x - (ox + olen)) < 1e-6
-                            or abs(candidate_x + length - ox) < 1e-6
-                        )
-
-                        touches_y = (
-                            abs(candidate_y - (oy + owid)) < 1e-6
-                            or abs(candidate_y + width - oy) < 1e-6
-                        )
-
-                        if (
-                            (touches_x and vertical_overlap)
-                            or (touches_y and horizontal_overlap)
-                        ):
-                            makes_shared_wall = True
-                            break
-
-                    priority = 0 if makes_shared_wall else 1
-
-                    valid_options.append(
-                        (priority, distance, candidate_x, candidate_y)
-                    )
-
-        if valid_options:
-            _, _, best_x, best_y = min(
-                valid_options,
-                key=lambda item: (item[0], item[1])
-            )
-
-            result.at[i, "X"] = round(best_x, 2)
-            result.at[i, "Y"] = round(best_y, 2)
-
-        else:
-            result.at[i, "X"] = round(max(0.0, grid_x), 2)
-            result.at[i, "Y"] = round(max(0.0, grid_y), 2)
+        if not changed:
+            break
 
     return result
 
@@ -349,7 +335,6 @@ def clean_openings(openings, rooms):
         room = matching.iloc[0]
 
         horizontal = opening["Қабырға"] in ["Төменгі", "Жоғарғы"]
-
         wall_length = (
             room["Ұзындығы"] if horizontal else room["Ені"]
         )
@@ -465,10 +450,7 @@ def generate_ai_rooms(prompt, api_key):
     if not 1 <= len(rooms) <= 12:
         raise ValueError("Бөлмелер саны 1 мен 12 аралығында болуы керек.")
 
-    return arrange_rooms(clean_rooms(pd.DataFrame(rooms)))
-
-
-# =====================================================
+    return arrange_rooms(clean_rooms(pd.DataFrame(rooms)))# =====================================================
 # 6. 2D ЖОСПАР
 # =====================================================
 
@@ -515,11 +497,7 @@ def create_2d_plot(rooms, openings):
             room = room_match.iloc[0]
             p1, p2 = opening_geometry(room, opening)
 
-            color = (
-                "#168B45"
-                if opening["Түрі"] == "Есік"
-                else "#1683C4"
-            )
+            color = "#168B45" if opening["Түрі"] == "Есік" else "#1683C4"
 
             ax.plot(
                 [p1[0], p2[0]],
@@ -614,3 +592,777 @@ def create_3d_plot(df):
     )
 
     return fig
+
+
+# =====================================================
+# 8. DXF ЭКСПОРТЫ
+# =====================================================
+
+def create_dxf(rooms, openings):
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+
+    doc.layers.new("ROOMS", dxfattribs={"color": 7})
+    doc.layers.new("TEXT", dxfattribs={"color": 2})
+    doc.layers.new("DOORS", dxfattribs={"color": 3})
+    doc.layers.new("WINDOWS", dxfattribs={"color": 5})
+
+    for _, room in rooms.iterrows():
+        x = float(room["X"])
+        y = float(room["Y"])
+        length = float(room["Ұзындығы"])
+        width = float(room["Ені"])
+
+        points = [
+            (x, y),
+            (x + length, y),
+            (x + length, y + width),
+            (x, y + width)
+        ]
+
+        msp.add_lwpolyline(
+            points,
+            close=True,
+            dxfattribs={"layer": "ROOMS"}
+        )
+
+        msp.add_text(
+            f"{room['Бөлме']} {length:.1f}x{width:.1f}m",
+            dxfattribs={
+                "layer": "TEXT",
+                "height": 0.25,
+                "insert": (x + length / 2, y + width / 2)
+            }
+        )
+
+    for _, opening in openings.iterrows():
+        room_match = rooms[
+            rooms["Бөлме"] == opening["Бөлме"]
+        ]
+
+        if room_match.empty:
+            continue
+
+        room = room_match.iloc[0]
+        p1, p2 = opening_geometry(room, opening)
+
+        layer = (
+            "DOORS" if opening["Түрі"] == "Есік"
+            else "WINDOWS"
+        )
+
+        msp.add_line(
+            p1,
+            p2,
+            dxfattribs={"layer": layer}
+        )
+
+        middle = (
+            (p1[0] + p2[0]) / 2,
+            (p1[1] + p2[1]) / 2
+        )
+
+        msp.add_text(
+            f"{opening['Түрі']} {opening['Ені']:.2f}m",
+            dxfattribs={
+                "layer": "TEXT",
+                "height": 0.15,
+                "insert": middle
+            }
+        )
+
+    buffer = io.StringIO()
+    doc.write(buffer)
+
+    return buffer.getvalue().encode("utf-8")
+
+
+# =====================================================
+# 9. SIDEBAR — AI БАСҚАРУ
+# =====================================================
+
+st.sidebar.header("⚙️ Жоба параметрлері")
+
+st.sidebar.info(
+    "AI бөлме өлшемдерін ұсынады. "
+    "Бөлмелерді өзгертіп, есік пен терезе қоса аласың."
+)
+
+try:
+    api_key = st.secrets.get("GEMINI_API_KEY")
+    if api_key:
+        api_key = str(api_key).strip()
+except Exception:
+    api_key = None
+
+st.sidebar.subheader("🤖 AI арқылы жоспар жасау")
+
+ai_prompt = st.sidebar.text_area(
+    "Қандай үй қажет?",
+    value="120 шаршы метрлік, 3 жатын бөлмесі бар заманауи үй жобасын жаса."
+)
+
+if st.sidebar.button("✨ AI жоспар ұсынсын", use_container_width=True):
+    if not api_key:
+        st.sidebar.error("GEMINI_API_KEY табылмады. Secrets бөлімін тексер.")
+    else:
+        try:
+            with st.spinner("AI үй жоспарын дайындап жатыр..."):
+                new_df = generate_ai_rooms(ai_prompt, api_key)
+
+            st.session_state.rooms = new_df
+            st.session_state.openings = pd.DataFrame(columns=[
+                "Түрі", "Бөлме", "Қабырға",
+                "Қашықтық", "Ені", "Биіктігі"
+            ])
+            st.session_state.canvas_version += 1
+            st.rerun()
+
+        except Exception as e:
+            st.sidebar.error(
+                f"Gemini қатесі ({type(e).__name__}): {e}"
+            )
+            st.sidebar.caption(
+                "Қате мәтінін толық қарап шық. API кілтін чатқа жіберме."
+            )
+
+
+# =====================================================
+# 10. БӨЛМЕ ӨЛШЕМДЕРІ
+# =====================================================
+
+st.subheader("📐 1. Бөлме өлшемдерін өзгерту")
+
+edited_df = st.data_editor(
+    st.session_state.rooms,
+    num_rows="dynamic",
+    use_container_width=True,
+    key=f"room_editor_{st.session_state.canvas_version}",
+    column_config={
+        "Бөлме": st.column_config.TextColumn("Бөлме атауы"),
+        "Ұзындығы": st.column_config.NumberColumn(
+            "Ұзындығы (м)", min_value=0.1, max_value=30.0, step=0.1
+        ),
+        "Ені": st.column_config.NumberColumn(
+            "Ені (м)", min_value=0.1, max_value=30.0, step=0.1
+        ),
+        "X": st.column_config.NumberColumn(
+            "X координатасы (м)", min_value=0.0, step=0.1
+        ),
+        "Y": st.column_config.NumberColumn(
+            "Y координатасы (м)", min_value=0.0, step=0.1
+        )
+    }
+)
+
+c1, c2 = st.columns(2)
+
+with c1:
+    if st.button("💾 Бөлмелерді сақтау", use_container_width=True):
+        try:
+            st.session_state.rooms = clean_rooms(edited_df)
+            st.session_state.canvas_version += 1
+            st.rerun()
+        except Exception as e:
+            st.error(str(e))
+
+with c2:
+    if st.button("↩️ Бастапқы жоспарға қайту", use_container_width=True):
+        st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
+        st.session_state.openings = pd.DataFrame(columns=[
+            "Түрі", "Бөлме", "Қабырға",
+            "Қашықтық", "Ені", "Биіктігі"
+        ])
+        st.session_state.canvas_version += 1
+        st.rerun()
+
+
+# =====================================================
+# 11. ЕСІК ПЕН ТЕРЕЗЕ ҚОСУ
+# =====================================================
+
+st.divider()
+st.subheader("🚪 2. Есік пен терезе орналастыру")
+
+rooms = clean_rooms(st.session_state.rooms)
+room_names = rooms["Бөлме"].tolist()
+
+with st.container(border=True):
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        opening_type = st.selectbox(
+            "Элемент түрі",
+            ["Есік", "Терезе"]
+        )
+
+    with col2:
+        selected_room = st.selectbox(
+            "Қай бөлмеге?",
+            room_names
+        )
+
+    with col3:
+        selected_wall = st.selectbox(
+            "Қай қабырғаға?",
+            WALLS
+        )
+
+    room_data = rooms[
+        rooms["Бөлме"] == selected_room
+    ].iloc[0]
+
+    wall_length = (
+        float(room_data["Ұзындығы"])
+        if selected_wall in ["Төменгі", "Жоғарғы"]
+        else float(room_data["Ені"])
+    )
+
+    col4, col5, col6 = st.columns(3)
+
+    with col4:
+        opening_width = st.number_input(
+            "Ені (м)",
+            min_value=0.3,
+            max_value=5.0,
+            value=0.9 if opening_type == "Есік" else 1.2,
+            step=0.1
+        )
+
+    with col5:
+        opening_height = st.number_input(
+            "Биіктігі (м)",
+            min_value=0.3,
+            max_value=4.0,
+            value=2.1 if opening_type == "Есік" else 1.2,
+            step=0.1
+        )
+
+    with col6:
+        max_offset = max(0.0, wall_length - opening_width)
+
+        opening_offset = st.number_input(
+            "Қабырға басынан қашықтық (м)",
+            min_value=0.0,
+            max_value=float(max_offset),
+            value=0.0,
+            step=0.1
+        )
+
+    if st.button("➕ Есік / терезе қосу", use_container_width=True):
+        if opening_width > wall_length:
+            st.error("Элемент қабырға ұзындығынан үлкен.")
+        else:
+            new_opening = pd.DataFrame([{
+                "Түрі": opening_type,
+                "Бөлме": selected_room,
+                "Қабырға": selected_wall,
+                "Қашықтық": opening_offset,
+                "Ені": opening_width,
+                "Биіктігі": opening_height
+            }])
+
+            st.session_state.openings = pd.concat(
+                [st.session_state.openings, new_opening],
+                ignore_index=True
+            )
+
+            st.session_state.canvas_version += 1
+            st.success(f"{opening_type} қосылды.")
+            st.rerun()
+
+
+# =====================================================
+# 12. ЕСІК ПЕН ТЕРЕЗЕ КЕСТЕСІ
+# =====================================================
+
+st.subheader("📋 Орнатылған есіктер мен терезелер")
+
+if st.session_state.openings.empty:
+    st.info("Әзірге есік немесе терезе қосылған жоқ.")
+else:
+    edited_openings = st.data_editor(
+        st.session_state.openings,
+        num_rows="dynamic",
+        use_container_width=True,
+        key=f"opening_editor_{st.session_state.canvas_version}",
+        column_config={
+            "Түрі": st.column_config.SelectboxColumn(
+                "Түрі", options=["Есік", "Терезе"]
+            ),
+            "Бөлме": st.column_config.SelectboxColumn(
+                "Бөлме", options=room_names
+            ),
+            "Қабырға": st.column_config.SelectboxColumn(
+                "Қабырға", options=WALLS
+            ),
+            "Қашықтық": st.column_config.NumberColumn(
+                "Қашықтық (м)", min_value=0.0, step=0.1
+            ),
+            "Ені": st.column_config.NumberColumn(
+                "Ені (м)", min_value=0.1, step=0.1
+            ),
+            "Биіктігі": st.column_config.NumberColumn(
+                "Биіктігі (м)", min_value=0.1, step=0.1
+            )
+        }
+    )
+
+    if st.button("💾 Есік пен терезе өзгерістерін сақтау"):
+        try:
+            st.session_state.openings = clean_openings(
+                edited_openings, rooms
+            )
+            st.session_state.canvas_version += 1
+            st.success("Өзгерістер сақталды.")
+            st.rerun()
+        except Exception as e:
+            st.error(str(e))
+
+
+# =====================================================
+# 13. ЖОСПАРДЫ ТЕКСЕРУ
+# =====================================================
+
+try:
+    current_df = clean_rooms(st.session_state.rooms)
+    current_openings = clean_openings(
+        st.session_state.openings, current_df
+    )
+except Exception as e:
+    st.error(f"Жоспар қатесі: {e}")
+    st.stop()
+
+collisions = check_collisions(current_df)
+
+if collisions:
+    st.warning("Бөлмелер қабаттасып тұр: " + "; ".join(collisions))
+else:
+    st.success("Бөлмелер бір-бірімен қабаттаспаған.")# =====================================================
+# 14. ТЫШҚАНМЕН БӨЛМЕ, ЕСІК, ТЕРЕЗЕ ЖЫЛЖЫТУ
+# =====================================================
+
+st.divider()
+st.subheader("🖱️ 3. 2D редактор — элементтерді жылжыту")
+
+st.write(
+    "Алдымен Canvas құралдар тақтасынан Edit режимін қос. "
+    "Содан кейін бөлмені таңдап, тышқанмен сүйреп жылжыт немесе "
+    "бұрыштарынан өлшемін өзгерт. Соңында «2D редактордағы өзгерістерді "
+    "қолдану» батырмасын бас. Бөлмелер 10 см торға және 30 см-ге дейінгі "
+    "жақын қабырғаға автоматты түрде түйістіріледі."
+)
+
+max_x, max_y = get_house_size(current_df)
+
+canvas_width = 1000
+canvas_height = 650
+
+scale = min(
+    65,
+    900 / max(max_x, 1),
+    560 / max(max_y, 1)
+)
+
+objects = []
+
+# Алдымен бөлмелер
+for i, room in current_df.iterrows():
+    length = float(room["Ұзындығы"])
+    width = float(room["Ені"])
+    x = float(room["X"])
+    y = float(room["Y"])
+
+    left = 40 + x * scale
+    top = canvas_height - 40 - (y + width) * scale
+
+    objects.append({
+        "type": "Rect",
+        "version": "7.0.0",
+        "left": left,
+        "top": top,
+        "width": length * scale,
+        "height": width * scale,
+        "fill": COLORS[i % len(COLORS)],
+        "stroke": "#222222",
+        "strokeWidth": 2,
+        "scaleX": 1,
+        "scaleY": 1,
+        "originX": "left",
+        "originY": "top",
+        "selectable": True,
+        "hasControls": True,
+        "hasBorders": True
+    })
+
+
+# Одан кейін есіктер мен терезелер
+for _, opening in current_openings.iterrows():
+    room_match = current_df[
+        current_df["Бөлме"] == opening["Бөлме"]
+    ]
+
+    if room_match.empty:
+        continue
+
+    room = room_match.iloc[0]
+    p1, p2 = opening_geometry(room, opening)
+
+    x1, y1 = p1
+    x2, y2 = p2
+
+    thickness = 10
+
+    left = 40 + min(x1, x2) * scale
+    top = canvas_height - 40 - max(y1, y2) * scale
+
+    width_px = max(abs(x2 - x1) * scale, thickness)
+    height_px = max(abs(y2 - y1) * scale, thickness)
+
+    color = (
+        "#20A050" if opening["Түрі"] == "Есік"
+        else "#1683C4"
+    )
+
+    objects.append({
+        "type": "Rect",
+        "version": "7.0.0",
+        "left": left,
+        "top": top,
+        "width": width_px,
+        "height": height_px,
+        "fill": color,
+        "stroke": "#111111",
+        "strokeWidth": 1,
+        "scaleX": 1,
+        "scaleY": 1,
+        "originX": "left",
+        "originY": "top",
+        "selectable": True,
+        "hasControls": True,
+        "hasBorders": True
+    })
+
+
+initial_drawing = {
+    "version": "7.0.0",
+    "objects": objects
+}
+
+canvas_result = st_canvas(
+    fill_color="rgba(100, 180, 220, 0.3)",
+    stroke_width=2,
+    stroke_color="#222222",
+    background_color="#FFFFFF",
+    height=canvas_height,
+    width=canvas_width,
+    drawing_mode="rect",
+    initial_drawing=initial_drawing,
+    update_streamlit=True,
+    key=f"plan_canvas_{st.session_state.canvas_version}"
+)
+
+
+if st.button("📍 2D редактордағы өзгерістерді қолдану"):
+    try:
+        if canvas_result.json_data is None:
+            st.error("Редактор деректері дайын емес.")
+        else:
+            canvas_objects = canvas_result.json_data.get("objects", [])
+
+            expected_count = len(current_df) + len(current_openings)
+
+            if len(canvas_objects) != expected_count:
+                st.error(
+                    "Редактордағы элементтер саны өзгерген. "
+                    "Бөлме, есік және терезені тек жылжытып немесе "
+                    "өлшемін өзгертіп көр."
+                )
+            else:
+                updated_rooms = current_df.copy()
+                updated_openings = current_openings.copy()
+
+                # Бөлмелердің координаттарын сақтау
+                for i in range(len(current_df)):
+                    obj = canvas_objects[i]
+
+                    left = float(obj.get("left", 40))
+                    top = float(obj.get("top", 40))
+
+                    width_px = (
+                        float(obj.get("width", 1))
+                        * float(obj.get("scaleX", 1))
+                    )
+
+                    height_px = (
+                        float(obj.get("height", 1))
+                        * float(obj.get("scaleY", 1))
+                    )
+
+                    new_x = max(0, (left - 40) / scale)
+
+                    new_y = max(
+                        0,
+                        (canvas_height - 40 - top - height_px) / scale
+                    )
+
+                    updated_rooms.loc[i, "X"] = round(new_x, 2)
+                    updated_rooms.loc[i, "Y"] = round(new_y, 2)
+                    updated_rooms.loc[i, "Ұзындығы"] = round(
+                        width_px / scale, 2
+                    )
+                    updated_rooms.loc[i, "Ені"] = round(
+                        height_px / scale, 2
+                    )
+
+                updated_rooms = clean_rooms(updated_rooms)
+
+                # Бөлмелерді жақын қабырға шеттеріне және 10 см торға туралау
+                updated_rooms = snap_rooms(
+                    updated_rooms,
+                    grid=0.1,
+                    tolerance=0.30
+                )
+
+                updated_rooms = clean_rooms(updated_rooms)
+
+                # Есік пен терезелерді ең жақын қабырғаға бекіту
+                for j in range(len(current_openings)):
+                    obj = canvas_objects[len(current_df) + j]
+
+                    left = float(obj.get("left", 40))
+                    top = float(obj.get("top", 40))
+
+                    width_px = (
+                        float(obj.get("width", 1))
+                        * float(obj.get("scaleX", 1))
+                    )
+
+                    height_px = (
+                        float(obj.get("height", 1))
+                        * float(obj.get("scaleY", 1))
+                    )
+
+                    center_x = (left + width_px / 2 - 40) / scale
+
+                    center_y = (
+                        canvas_height - 40 - top - height_px / 2
+                    ) / scale
+
+                    opening = updated_openings.iloc[j]
+
+                    room_match = updated_rooms[
+                        updated_rooms["Бөлме"] == opening["Бөлме"]
+                    ]
+
+                    if room_match.empty:
+                        continue
+
+                    room = room_match.iloc[0]
+
+                    x = float(room["X"])
+                    y = float(room["Y"])
+                    length = float(room["Ұзындығы"])
+                    width = float(room["Ені"])
+
+                    distances = {
+                        "Төменгі": abs(center_y - y),
+                        "Жоғарғы": abs(center_y - (y + width)),
+                        "Сол жақ": abs(center_x - x),
+                        "Оң жақ": abs(center_x - (x + length))
+                    }
+
+                    wall = min(distances, key=distances.get)
+
+                    if wall in ["Төменгі", "Жоғарғы"]:
+                        opening_size = width_px / scale
+                        offset = center_x - x - opening_size / 2
+                        wall_length = length
+                    else:
+                        opening_size = height_px / scale
+                        offset = center_y - y - opening_size / 2
+                        wall_length = width
+
+                    opening_size = max(0.3, opening_size)
+                    opening_size = min(opening_size, wall_length)
+
+                    offset = max(
+                        0,
+                        min(offset, wall_length - opening_size)
+                    )
+
+                    updated_openings.loc[j, "Қабырға"] = wall
+                    updated_openings.loc[j, "Қашықтық"] = round(
+                        offset, 2
+                    )
+                    updated_openings.loc[j, "Ені"] = round(
+                        opening_size, 2
+                    )
+
+                st.session_state.rooms = updated_rooms
+                st.session_state.openings = clean_openings(
+                    updated_openings,
+                    updated_rooms
+                )
+
+                st.session_state.canvas_version += 1
+                st.success("Бөлмелер мен элементтер жаңартылды.")
+                st.rerun()
+
+    except Exception as e:
+        st.error(f"Редактор қатесі: {type(e).__name__}: {e}")
+        st.caption(
+            "Егер бөлме жылжымаса, Canvas үстіндегі құралдар тақтасынан "
+            "Edit режимін қосып көр."
+        )
+
+
+if st.button("🧲 Бөлмелерді автоматты туралау", use_container_width=True):
+    try:
+        aligned_rooms = snap_rooms(
+            clean_rooms(st.session_state.rooms),
+            grid=0.1,
+            tolerance=0.30
+        )
+
+        st.session_state.rooms = clean_rooms(aligned_rooms)
+        st.session_state.canvas_version += 1
+
+        st.success(
+            "Бөлмелер 10 см торға және 30 см шегіндегі "
+            "жақын қабырғаларға түйістірілді."
+        )
+
+        st.rerun()
+
+    except Exception as e:
+        st.error(f"Автоматты туралау қатесі: {type(e).__name__}: {e}")
+
+
+# =====================================================
+# 15. 2D ЖӘНЕ 3D КӨРІНІС
+# =====================================================
+
+st.divider()
+st.subheader("🏗️ 4. Үй жоспары")
+
+current_df = clean_rooms(st.session_state.rooms)
+current_openings = clean_openings(
+    st.session_state.openings,
+    current_df
+)
+
+tab2d, tab3d = st.tabs(["📐 2D жоспар", "🏠 3D көрініс"])
+
+with tab2d:
+    st.caption("Жасыл — есік. Көк — терезе.")
+    fig2d = create_2d_plot(current_df, current_openings)
+    st.pyplot(fig2d, use_container_width=True)
+    plt.close(fig2d)
+
+with tab3d:
+    st.info(
+        "3D көріністе әзірге бөлмелер көрсетіледі. "
+        "Есік пен терезенің 3D моделі кейін қосылады."
+    )
+
+    fig3d = create_3d_plot(current_df)
+    st.plotly_chart(fig3d, use_container_width=True)
+
+
+# =====================================================
+# 16. ЖОБА СТАТИСТИКАСЫ
+# =====================================================
+
+st.divider()
+st.subheader("📊 5. Жоба статистикасы")
+
+max_x, max_y = get_house_size(current_df)
+
+total_area = (
+    current_df["Ұзындығы"] * current_df["Ені"]
+).sum()
+
+c1, c2, c3, c4 = st.columns(4)
+
+c1.metric("Бөлме саны", len(current_df))
+c2.metric("Бөлмелер ауданы", f"{total_area:.2f} м²")
+c3.metric("Жоспар өлшемі", f"{max_x:.1f} × {max_y:.1f} м")
+c4.metric("Есік / терезе", len(current_openings))
+
+
+# =====================================================
+# 17. PNG / PDF / DXF ЭКСПОРТ
+# =====================================================
+
+st.divider()
+st.subheader("📥 6. Жобаны жүктеу")
+
+fig_export = create_2d_plot(current_df, current_openings)
+
+png_buffer = io.BytesIO()
+
+fig_export.savefig(
+    png_buffer,
+    format="png",
+    dpi=200,
+    bbox_inches="tight"
+)
+
+png_buffer.seek(0)
+
+pdf_buffer = io.BytesIO()
+
+fig_export.savefig(
+    pdf_buffer,
+    format="pdf",
+    bbox_inches="tight"
+)
+
+pdf_buffer.seek(0)
+
+dxf_data = create_dxf(current_df, current_openings)
+
+d1, d2, d3 = st.columns(3)
+
+with d1:
+    st.download_button(
+        "🖼️ PNG жүктеу",
+        data=png_buffer,
+        file_name="planai_house_plan.png",
+        mime="image/png",
+        use_container_width=True
+    )
+
+with d2:
+    st.download_button(
+        "📄 PDF жүктеу",
+        data=pdf_buffer,
+        file_name="planai_house_plan.pdf",
+        mime="application/pdf",
+        use_container_width=True
+    )
+
+with d3:
+    st.download_button(
+        "📐 DXF жүктеу",
+        data=dxf_data,
+        file_name="planai_house_plan.dxf",
+        mime="application/dxf",
+        use_container_width=True
+    )
+
+plt.close(fig_export)
+
+
+# =====================================================
+# 18. ТӨМЕНГІ АҚПАРАТ
+# =====================================================
+
+st.divider()
+
+st.caption(
+    "PlanAI — үй жоспарын бастапқы жобалау прототипі. "
+    "DXF файлында бөлме контурлары, атаулар, есік және "
+    "терезе белгілері бар. Бұл толық құрылыс-жобалау құжаты емес."
+)
