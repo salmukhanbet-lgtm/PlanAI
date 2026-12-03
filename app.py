@@ -344,52 +344,140 @@ def create_default_plan(length=20.0, width=10.0):
 # =====================================================
 
 def arrange_rooms(df, house_length, house_width):
-    """Бөлмелерді үйдің нақты шекарасына сыйғызып қатарлап орналастырады."""
-    df = clean_rooms(df)
+    """Бөлмелерді сыртқы шекара ішінде саңылаусыз, түйісетін қатарларға жинайды.
 
+    Бөлмелердің ұсынылған өлшемдері бастапқы бағдар ретінде алынады.
+    Тікбұрышты үйдің толық ауданын саңылаусыз жабу үшін қатар биіктігі
+    және әр қатардағы соңғы бөлменің ұзындығы қажет болғанда түзетіледі.
+    """
+    df = clean_rooms(df)
     house_length = float(house_length)
     house_width = float(house_width)
     if house_length <= 0 or house_width <= 0:
         raise ValueError("Үйдің ұзындығы мен ені нөлден үлкен болуы керек.")
+    if df.empty:
+        raise ValueError("Орналастыратын бөлмелер тізімі бос.")
 
-    x = 0.0
-    y = 0.0
-    row_height = 0.0
-
-    for i in range(len(df)):
-        room_length = float(df.loc[i, "Ұзындығы"])
-        room_width = float(df.loc[i, "Ені"])
-
-        # Бөлме берілген бағытта сыймаса, өлшемдерін ауыстырып көреміз.
-        if room_length > house_length or room_width > house_width:
-            if room_width <= house_length and room_length <= house_width:
-                room_length, room_width = room_width, room_length
-                df.loc[i, "Ұзындығы"] = room_length
-                df.loc[i, "Ені"] = room_width
-            else:
-                raise ValueError(
-                    f"«{df.loc[i, 'Бөлме']}» бөлмесі ({room_length:g} × "
-                    f"{room_width:g} м) үй өлшеміне сыймайды "
-                    f"({house_length:g} × {house_width:g} м)."
-                )
-
-        if x > 0 and x + room_length > house_length + 0.001:
-            x = 0.0
-            y += row_height
-            row_height = 0.0
-
-        if y + room_width > house_width + 0.001:
+    # Бір қатарға бөлмелерді бастапқы ұзындықтары бойынша сыйғанша жинаймыз.
+    rows = []
+    current = []
+    used_length = 0.0
+    for idx in range(len(df)):
+        room_length = float(df.loc[idx, "Ұзындығы"])
+        room_width = float(df.loc[idx, "Ені"])
+        if room_length > house_length and room_width <= house_length:
+            room_length, room_width = room_width, room_length
+        if room_length > house_length + 0.001:
             raise ValueError(
-                "Gemini ұсынған бөлмелердің барлығын үйдің ішіне орналастыру "
-                "мүмкін болмады. Үй өлшемін үлкейтіңіз немесе бөлме санын азайтыңыз."
+                f"«{df.loc[idx, 'Бөлме']}» бөлмесінің ұзындығы үйдің "
+                f"{house_length:g} м ұзындығына сыймайды."
             )
+        if current and used_length + room_length > house_length + 0.001:
+            rows.append(current)
+            current = []
+            used_length = 0.0
+        current.append((idx, room_length, room_width))
+        used_length += room_length
+    if current:
+        rows.append(current)
 
-        df.loc[i, "X"] = x
-        df.loc[i, "Y"] = y
-        x += room_length
-        row_height = max(row_height, room_width)
+    # Қатар биіктіктерін үйдің толық еніне пропорционалды түрде келтіреміз.
+    raw_heights = [max(item[2] for item in row) for row in rows]
+    total_raw = sum(raw_heights)
+    if total_raw <= 0:
+        raise ValueError("Бөлме ендері дұрыс берілмеген.")
+    row_heights = [h * house_width / total_raw for h in raw_heights]
 
-    return clean_rooms(df)
+    # Тым жіңішке қатарлар — физикалық тұрғыдан жарамсыз нәтиже.
+    if any(h < 1.2 for h in row_heights):
+        raise ValueError(
+            "Бөлмелер саны мен өлшемдері берілген үйге саңылаусыз "
+            "орналастыруға тым тығыз. Үй өлшемін үлкейтіңіз немесе "
+            "бөлмелер санын/талаптарын азайтыңыз."
+        )
+
+    result = df.copy()
+    for numeric_col in ["Ұзындығы", "Ені", "X", "Y"]:
+        result[numeric_col] = result[numeric_col].astype(float)
+    y = 0.0
+    for row_index, row in enumerate(rows):
+        row_height = row_heights[row_index]
+        lengths = [item[1] for item in row]
+        total_length = sum(lengths)
+        # Қатардың барлық ұзындығы сыртқы шекараға дейін жетуі керек.
+        if total_length <= 0:
+            raise ValueError("Қатар ұзындығын есептеу мүмкін болмады.")
+        widths_x = [value * house_length / total_length for value in lengths]
+        x = 0.0
+        for position, (idx, _, _) in enumerate(row):
+            room_x_length = widths_x[position]
+            result.loc[idx, "X"] = x
+            result.loc[idx, "Y"] = y
+            result.loc[idx, "Ұзындығы"] = room_x_length
+            result.loc[idx, "Ені"] = row_height
+            x += room_x_length
+        y += row_height
+
+    # Дөңгелектеу қателігін соңғы қатар/бөлмеге қалдырмай, шекараны дәл бекітеміз.
+    last_row = rows[-1]
+    last_idx = last_row[-1][0]
+    result.loc[last_idx, "Ұзындығы"] = (
+        house_length - float(result.loc[last_idx, "X"])
+    )
+    final_row_height = house_width - float(result.loc[last_idx, "Y"])
+    for idx, _, _ in last_row:
+        result.loc[idx, "Ені"] = final_row_height
+
+    result = clean_rooms(result)
+    if check_collisions(result):
+        raise ValueError("Автоматты орналастыруда бөлмелер қабаттасып кетті.")
+
+    # Әр бөлме шекара ішінде және бөлмелер ауданы үй ауданын толық жабуы тиіс.
+    for _, room in result.iterrows():
+        if (room["X"] < -0.001 or room["Y"] < -0.001 or
+            room["X"] + room["Ұзындығы"] > house_length + 0.001 or
+            room["Y"] + room["Ені"] > house_width + 0.001):
+            raise ValueError("Бөлмелердің бірі үйдің сыртқы шекарасынан асып кетті.")
+    room_area = float((result["Ұзындығы"] * result["Ені"]).sum())
+    house_area = house_length * house_width
+    if abs(room_area - house_area) > max(0.01, house_area * 0.0001):
+        raise ValueError("Бөлмелер үй аумағын толық жаппай тұр; бос орын қалды.")
+    return result
+
+
+def extract_house_dimensions(prompt, default_length, default_width):
+    """Мәтіндегі 15x12, 15×12 м немесе ұзындық/ені жазылған өлшемді анықтайды."""
+    text = str(prompt or "")
+    number = r"(\d+(?:[.,]\d+)?)"
+
+    # Ең жиі қолданылатын жазылу: 15x12 м, 15 × 12, 15х12м.
+    match = re.search(
+        rf"(?<![\d]){number}\s*[xх×*]\s*{number}\s*(?:м|метр)?\b",
+        text,
+        flags=re.IGNORECASE
+    )
+    if match:
+        length = float(match.group(1).replace(",", "."))
+        width = float(match.group(2).replace(",", "."))
+        if 1 <= length <= 100 and 1 <= width <= 100:
+            return length, width, True
+
+    # Балама жазылу: ұзындығы 15 м, ені 12 м.
+    length_match = re.search(
+        rf"ұзындығы\s*[:=]?\s*{number}\s*(?:м|метр)?",
+        text, flags=re.IGNORECASE
+    )
+    width_match = re.search(
+        rf"ені\s*[:=]?\s*{number}\s*(?:м|метр)?",
+        text, flags=re.IGNORECASE
+    )
+    if length_match and width_match:
+        length = float(length_match.group(1).replace(",", "."))
+        width = float(width_match.group(1).replace(",", "."))
+        if 1 <= length <= 100 and 1 <= width <= 100:
+            return length, width, True
+
+    return float(default_length), float(default_width), False
 
 
 def generate_ai_rooms(prompt, api_key, house_length, house_width):
@@ -441,6 +529,13 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 6. Ешбір бөлмені пайдаланушы сұрамағандықтан ғана алып тастама. Сұраныс
    физикалық тұрғыдан сыймаса, JSON ішіндегі "notes" өрісінде нақты себебін жаз.
 7. Тек бөлме тізімін қайтар. Координаталарды бағдарлама өзі есептейді.
+8. Бөлмелерді бір-біріне қабырғалары тиіп тұратындай етіп, қатар-қатар
+   орналастыруға болатын ретпен бер. Бөлмелер арасында бос дәліз/саңылау
+   қалдырма; дәліз керек болса, оны жеке «Дәліз» бөлмесі ретінде қос.
+9. Үйдің сыртқы шекарасынан ешбір бөлме шықпасын. Бөлмелердің жалпы
+   орналасуы үйдің ішкі ауданын толық жапсын; сыртта қалған аймақ болмауы керек.
+10. Бөлмелердің өлшемдері ұсыныс ретінде беріледі: бағдарлама шекараны
+    саңылаусыз жабу үшін қатарлар мен бөлме өлшемдерін пропорционалды түзетуі мүмкін.
 
 МІНДЕТТІ JSON ПІШІМІ (JSON-нан тыс мәтін қоспа):
 {{
@@ -882,6 +977,17 @@ ai_prompt = st.sidebar.text_area(
     height=120
 )
 
+# Сұраныс мәтінінде нақты габарит болса, ол sidebar өлшемдерінен басым болады.
+request_length, request_width, dimensions_from_prompt = extract_house_dimensions(
+    ai_prompt, house_length, house_width
+)
+if dimensions_from_prompt:
+    house_length, house_width = request_length, request_width
+    st.sidebar.info(
+        f"Сұраныстан анықталған үй өлшемі: {house_length:g} × {house_width:g} м. "
+        "Бұл өлшемдер сол жақ панельдегі мәндерден басым қолданылады."
+    )
+
 if st.sidebar.button(
     "✨ AI арқылы үй жобасын жасау",
     use_container_width=True
@@ -1240,7 +1346,7 @@ if collisions:
         "Бөлмелер қабаттасып тұр: " + "; ".join(collisions)
     )
 else:
-    st.success("Бөлмелер бір-бірімен қабаттаспайды.")# =====================================================
+    st.success("Бөлмелер қабаттаспайды. AI жоспары саңылаусыз түйісіп орналасуы тиіс.")# =====================================================
 # 18. DXF ФАЙЛЫН ДАЙЫНДАУ
 # =====================================================
 
