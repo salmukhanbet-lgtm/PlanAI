@@ -23,7 +23,7 @@ st.set_page_config(
 )
 
 st.title("🏠 PlanAI — AI үй жобалау")
-st.caption("Үй жоспарын жасау, бөлмелерді өңдеу және файлға экспорттау")
+st.caption("Үй өлшемін өзіңіз енгізіңіз, AI жоспарын жасаңыз, бөлмелерді өңдеңіз және экспорттаңыз")
 
 
 # =====================================================
@@ -91,8 +91,8 @@ def clean_rooms(df):
     if (df["Ұзындығы"] <= 0).any() or (df["Ені"] <= 0).any():
         raise ValueError("Бөлме өлшемдері нөлден үлкен болуы керек.")
 
-    if (df["Ұзындығы"] > 30).any() or (df["Ені"] > 30).any():
-        raise ValueError("Бөлме өлшемі 30 метрден аспауы керек.")
+    if (df["Ұзындығы"] > 100).any() or (df["Ені"] > 100).any():
+        raise ValueError("Бөлме өлшемі 100 метрден аспауы керек.")
 
     if (df["X"] < 0).any() or (df["Y"] < 0).any():
         raise ValueError("X және Y координаталары теріс болмауы керек.")
@@ -284,9 +284,6 @@ def create_default_plan(length=20.0, width=10.0):
     if length <= 0 or width <= 0:
         raise ValueError("Үй өлшемдері нөлден үлкен болуы керек.")
 
-    if length < 10 or width < 6:
-        raise ValueError("Бұл жоспар үшін ұзындығы кемінде 10 м, ені 6 м болуы керек.")
-
     first_row = width / 2
     second_row = width - first_row
 
@@ -345,38 +342,59 @@ def create_default_plan(length=20.0, width=10.0):
 # 6. GEMINI AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
 # =====================================================
 
-def arrange_rooms(df, max_width=20.0):
-    """AI ұсынған бөлмелерді бір-бірімен қабаттастырмай орналастыру."""
-
+def arrange_rooms(df, house_length, house_width):
+    """Бөлмелерді үйдің нақты шекарасына сыйғызып қатарлап орналастырады."""
     df = clean_rooms(df)
+
+    house_length = float(house_length)
+    house_width = float(house_width)
+    if house_length <= 0 or house_width <= 0:
+        raise ValueError("Үйдің ұзындығы мен ені нөлден үлкен болуы керек.")
 
     x = 0.0
     y = 0.0
     row_height = 0.0
 
     for i in range(len(df)):
-        length = float(df.loc[i, "Ұзындығы"])
-        width = float(df.loc[i, "Ені"])
+        room_length = float(df.loc[i, "Ұзындығы"])
+        room_width = float(df.loc[i, "Ені"])
 
-        if x > 0 and x + length > max_width:
+        # Бөлме берілген бағытта сыймаса, өлшемдерін ауыстырып көреміз.
+        if room_length > house_length or room_width > house_width:
+            if room_width <= house_length and room_length <= house_width:
+                room_length, room_width = room_width, room_length
+                df.loc[i, "Ұзындығы"] = room_length
+                df.loc[i, "Ені"] = room_width
+            else:
+                raise ValueError(
+                    f"«{df.loc[i, 'Бөлме']}» бөлмесі ({room_length:g} × "
+                    f"{room_width:g} м) үй өлшеміне сыймайды "
+                    f"({house_length:g} × {house_width:g} м)."
+                )
+
+        if x > 0 and x + room_length > house_length + 0.001:
             x = 0.0
             y += row_height
             row_height = 0.0
 
+        if y + room_width > house_width + 0.001:
+            raise ValueError(
+                "Gemini ұсынған бөлмелердің барлығын үйдің ішіне орналастыру "
+                "мүмкін болмады. Үй өлшемін үлкейтіңіз немесе бөлме санын азайтыңыз."
+            )
+
         df.loc[i, "X"] = x
         df.loc[i, "Y"] = y
-
-        x += length
-        row_height = max(row_height, width)
+        x += room_length
+        row_height = max(row_height, room_width)
 
     return clean_rooms(df)
 
 
-def generate_ai_rooms(prompt, api_key):
-    """Gemini-ден бөлме тізімін сұрайды."""
+def generate_ai_rooms(prompt, api_key, house_length, house_width):
+    """Gemini-ден берілген сыртқы өлшемдерге сай бөлмелер тізімін сұрайды."""
 
-    model_name = "gemini-3.8-flash"
-
+    model_name = "gemini-2.5-flash"
     try:
         model_name = str(
             st.secrets.get("GEMINI_MODEL", model_name)
@@ -387,28 +405,28 @@ def generate_ai_rooms(prompt, api_key):
     client = genai.Client(api_key=api_key)
 
     instruction = f"""
-Сен кәсіби үй жобалаушы көмекшісің.
+Сен кәсіби сәулетші-жобалаушы көмекшісің.
 
-Пайдаланушының сұранысы:
+ҮЙДІҢ НАҚТЫ СЫРТҚЫ ӨЛШЕМДЕРІ:
+- Ұзындығы: {house_length} метр
+- Ені: {house_width} метр
+
+Пайдаланушының талаптары:
 {prompt}
 
-Үйге арналған 6-9 бөлме ұсын.
-Бөлмелердің ұзындығы мен ені метрмен көрсетілсін.
-Бөлмелердің өлшемдері шынайы болсын.
+МІНДЕТТІ ШАРТТАР:
+1. Жоғарыдағы ұзындық пен ен — өзгертуге болмайтын нақты шекара.
+2. Барлық бөлмелер осы шекараның ішіне толық сыюы керек.
+3. Бөлмелердің ұзындығы {house_length} метрден, ені {house_width} метрден аспасын.
+4. 5–9 бөлме ұсын. Пайдаланушы нақты бөлме санын/түрін жазса, соны басшылыққа ал.
+5. Бөлмелердің өлшемдері шынайы болсын және бір-біріне сыйымды жоспар құруға мүмкіндік берсін.
+6. Тек бөлмелер тізімін қайтар; координаталарды бағдарлама өзі есептейді.
 
 Тек мына JSON құрылымында жауап бер:
 {{
   "rooms": [
-    {{
-      "name": "Қонақ бөлме",
-      "length": 6.0,
-      "width": 5.0
-    }},
-    {{
-      "name": "Ас үй",
-      "length": 4.0,
-      "width": 4.0
-    }}
+    {{"name": "Қонақ бөлме", "length": 5.0, "width": 4.0}},
+    {{"name": "Ас үй", "length": 3.0, "width": 3.0}}
   ]
 }}
 
@@ -421,23 +439,19 @@ JSON-нан басқа түсініктеме жазба.
     )
 
     answer = response.text
-
     if not answer:
         raise ValueError("Gemini бос жауап қайтарды.")
 
     answer = answer.strip()
-    answer = re.sub(r"^```json\s*", "", answer)
-    answer = re.sub(r"^```\s*", "", answer)
-    answer = re.sub(r"^```\s*", "", answer)
-    answer = re.sub(r"\s*```$", "", answer)
+    answer = re.sub(r"^```json\\s*", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"^```\\s*", "", answer)
+    answer = re.sub(r"\\s*```$", "", answer)
 
     data = json.loads(answer)
-
     if "rooms" not in data or not data["rooms"]:
         raise ValueError("Gemini жауабында бөлмелер табылмады.")
 
     result = []
-
     for item in data["rooms"]:
         result.append({
             "Бөлме": str(item["name"]),
@@ -448,45 +462,41 @@ JSON-нан басқа түсініктеме жазба.
         })
 
     ai_df = clean_rooms(pd.DataFrame(result))
-
     if len(ai_df) > 12:
         ai_df = ai_df.iloc[:12].copy()
 
-    return arrange_rooms(ai_df, max_width=20.0)
+    return arrange_rooms(ai_df, house_length, house_width)
 
 
-# =====================================================
-# 7. GEMINI ҚАТЕСІ БОЛСА АВТОМАТТЫ ЖОСПАР
-# =====================================================
+def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
+    """Gemini қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
 
-def generate_plan_with_fallback(prompt, api_key):
-    """
-    Алдымен Gemini-ді іске қосады.
-    Gemini 503 немесе басқа қате берсе, 20 × 10 м жоспар жасайды.
-    """
+    if api_key:
+        try:
+            ai_plan = generate_ai_rooms(
+                prompt, api_key, house_length, house_width
+            )
+            return ai_plan, "Gemini үй жоспарын көрсетілген өлшемдерге сай жасады."
+        except Exception as error:
+            error_text = f"{type(error).__name__}: {error}"
+            try:
+                fallback = create_default_plan(house_length, house_width)
+                return fallback, (
+                    "Gemini жоспар жасай алмады. Оның орнына сіз енгізген "
+                    f"{house_length:g} × {house_width:g} м өлшеміне автоматты "
+                    f"жоспар жасалды. Gemini қатесі: {error_text}"
+                )
+            except Exception as fallback_error:
+                raise ValueError(
+                    f"Gemini қатесі: {error_text}. "
+                    f"Автоматты жоспар да жасалмады: {fallback_error}"
+                )
 
-    if not api_key:
-        fallback = create_default_plan(20.0, 10.0)
-        return fallback, (
-            "GEMINI_API_KEY табылмады. "
-            "Сондықтан автоматты 20 × 10 м жоспар жасалды."
-        )
-
-    try:
-        ai_plan = generate_ai_rooms(prompt, api_key)
-
-        return ai_plan, "Gemini үй жоспарын сәтті жасады."
-
-    except Exception as error:
-        fallback = create_default_plan(20.0, 10.0)
-
-        error_text = str(error)
-
-        return fallback, (
-            "Gemini уақытша жауап бере алмады. "
-            "Автоматты 20 × 10 м жоспар жасалды. "
-            f"Қате: {type(error).__name__}: {error_text}"
-        )
+    fallback = create_default_plan(house_length, house_width)
+    return fallback, (
+        "GEMINI_API_KEY табылмады. Gemini қолданылмады, бірақ сіз енгізген "
+        f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
+    )
 
 
 # =====================================================
@@ -594,10 +604,21 @@ def opening_geometry(room, opening):
 # 9. 2D ЖОСПАР СЫЗУ
 # =====================================================
 
-def create_2d_plot(rooms, openings):
-    max_x, max_y = get_house_size(rooms)
+def create_2d_plot(rooms, openings, house_length=None, house_width=None):
+    room_max_x, room_max_y = get_house_size(rooms)
+    max_x = float(house_length) if house_length is not None else room_max_x
+    max_y = float(house_width) if house_width is not None else room_max_y
 
     fig, ax = plt.subplots(figsize=(14, 8))
+
+    # Үйдің сыртқы шекарасы
+    if house_length is not None and house_width is not None:
+        outer = patches.Rectangle(
+            (0, 0), float(house_length), float(house_width),
+            linewidth=3, edgecolor="#C62828", facecolor="none",
+            linestyle="--", zorder=10
+        )
+        ax.add_patch(outer)
 
     for i, room in rooms.iterrows():
         x = float(room["X"])
@@ -666,7 +687,7 @@ def create_2d_plot(rooms, openings):
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("Ұзындығы — метр")
     ax.set_ylabel("Ені — метр")
-    ax.set_title("PlanAI — үйдің 2D жоспары")
+    ax.set_title("PlanAI — үйдің 2D жоспары (қызыл үзік сызық — сыртқы шекара)")
     ax.grid(True, alpha=0.2)
 
     return fig
@@ -676,9 +697,38 @@ def create_2d_plot(rooms, openings):
 # 10. 3D ЖОСПАР СЫЗУ
 # =====================================================
 
-def create_3d_plot(rooms):
+def create_3d_plot(rooms, house_length=None, house_width=None):
     fig = go.Figure()
     wall_height = 2.8
+
+    # Үйдің сыртқы көлемдік шекарасы
+    if house_length is not None and house_width is not None:
+        x0, x1 = 0.0, float(house_length)
+        y0, y1 = 0.0, float(house_width)
+        envelope_edges = [
+            ((x0, y0, 0), (x1, y0, 0)),
+            ((x1, y0, 0), (x1, y1, 0)),
+            ((x1, y1, 0), (x0, y1, 0)),
+            ((x0, y1, 0), (x0, y0, 0)),
+            ((x0, y0, wall_height), (x1, y0, wall_height)),
+            ((x1, y0, wall_height), (x1, y1, wall_height)),
+            ((x1, y1, wall_height), (x0, y1, wall_height)),
+            ((x0, y1, wall_height), (x0, y0, wall_height)),
+            ((x0, y0, 0), (x0, y0, wall_height)),
+            ((x1, y0, 0), (x1, y0, wall_height)),
+            ((x1, y1, 0), (x1, y1, wall_height)),
+            ((x0, y1, 0), (x0, y1, wall_height)),
+        ]
+        for point_a, point_b in envelope_edges:
+            fig.add_trace(go.Scatter3d(
+                x=[point_a[0], point_b[0]],
+                y=[point_a[1], point_b[1]],
+                z=[point_a[2], point_b[2]],
+                mode="lines",
+                line=dict(color="#C62828", width=4, dash="dash"),
+                showlegend=False,
+                hoverinfo="skip"
+            ))
 
     for _, room in rooms.iterrows():
         x = float(room["X"])
@@ -752,10 +802,33 @@ try:
 except Exception:
     api_key = None
 
+st.sidebar.subheader("📏 Үйдің сыртқы өлшемдері")
+
+if "house_length" not in st.session_state:
+    st.session_state.house_length = 20.0
+if "house_width" not in st.session_state:
+    st.session_state.house_width = 10.0
+
+dim_col1, dim_col2 = st.sidebar.columns(2)
+with dim_col1:
+    house_length = st.number_input(
+        "Ұзындығы (м)", min_value=1.0, max_value=100.0,
+        value=float(st.session_state.house_length), step=0.5,
+        key="house_length_input"
+    )
+with dim_col2:
+    house_width = st.number_input(
+        "Ені (м)", min_value=1.0, max_value=100.0,
+        value=float(st.session_state.house_width), step=0.5,
+        key="house_width_input"
+    )
+
+st.session_state.house_length = float(house_length)
+st.session_state.house_width = float(house_width)
+
 ai_prompt = st.sidebar.text_area(
     "Үйге қойылатын талаптар",
-    value="Ені 10 метр, ұзындығы 20 метр болатын үй жобасын жаса. "
-          "3 жатын бөлме, қонақ бөлме, ас үй, жуынатын бөлме және дәліз болсын.",
+    value="3 жатын бөлме, қонақ бөлме, ас үй, жуынатын бөлме және дәліз болсын.",
     height=120
 )
 
@@ -764,18 +837,19 @@ if st.sidebar.button(
     use_container_width=True
 ):
     with st.spinner("Үй жоспары дайындалып жатыр..."):
-        new_plan, message = generate_plan_with_fallback(
-            ai_prompt,
-            api_key
-        )
-
-    st.session_state.rooms = new_plan
-    st.session_state.openings = pd.DataFrame(
-        columns=OPENING_COLUMNS
-    )
-    st.session_state.ai_message = message
-    st.session_state.version += 1
-    st.rerun()
+        try:
+            new_plan, message = generate_plan_with_fallback(
+                ai_prompt, api_key, house_length, house_width
+            )
+            st.session_state.rooms = new_plan
+            st.session_state.openings = pd.DataFrame(
+                columns=OPENING_COLUMNS
+            )
+            st.session_state.ai_message = message
+            st.session_state.version += 1
+            st.rerun()
+        except Exception as error:
+            st.sidebar.error(f"Жоспар жасау қатесі: {error}")
 
 
 if st.session_state.ai_message:
@@ -783,29 +857,32 @@ if st.session_state.ai_message:
 
 
 # =====================================================
-# 12. GEMINI-СІЗ ДАЙЫН 10 × 20 М ЖОСПАР
+# 12. GEMINI-СІЗ АВТОМАТТЫ ЖОСПАР
 # =====================================================
 
 st.sidebar.subheader("🏠 Автоматты жоспар")
-
 st.sidebar.write(
-    "Gemini істемей тұрса да, дайын 10 × 20 м үй жоспарын жасай аласың."
+    "Gemini істемесе де, жоғарыда енгізілген өлшемдермен жоспар жасалады."
 )
 
 if st.sidebar.button(
-    "🏠 10 × 20 м жоспар жасау",
+    "🏠 Енгізілген өлшеммен жоспар жасау",
     use_container_width=True
 ):
-    st.session_state.rooms = create_default_plan(20.0, 10.0)
-    st.session_state.openings = pd.DataFrame(
-        columns=OPENING_COLUMNS
-    )
-    st.session_state.ai_message = (
-        "Автоматты 20 × 10 м үй жоспары жасалды. "
-        "Бұл жоспар Gemini-ге тәуелсіз жұмыс істейді."
-    )
-    st.session_state.version += 1
-    st.rerun()
+    try:
+        st.session_state.rooms = create_default_plan(
+            house_length, house_width
+        )
+        st.session_state.openings = pd.DataFrame(
+            columns=OPENING_COLUMNS
+        )
+        st.session_state.ai_message = (
+            f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
+        )
+        st.session_state.version += 1
+        st.rerun()
+    except Exception as error:
+        st.sidebar.error(f"Автоматты жоспар қатесі: {error}")
 
 
 # =====================================================
@@ -833,13 +910,13 @@ edited_rooms = st.data_editor(
         "Ұзындығы": st.column_config.NumberColumn(
             "Ұзындығы (м)",
             min_value=0.1,
-            max_value=30.0,
+            max_value=100.0,
             step=0.1
         ),
         "Ені": st.column_config.NumberColumn(
             "Ені (м)",
             min_value=0.1,
-            max_value=30.0,
+            max_value=100.0,
             step=0.1
         ),
         "X": st.column_config.NumberColumn(
@@ -1127,6 +1204,25 @@ except Exception as e:
 
 collisions = check_collisions(current_rooms)
 
+outside_rooms = []
+for _, room in current_rooms.iterrows():
+    if (
+        float(room["X"]) + float(room["Ұзындығы"]) > house_length + 0.001
+        or float(room["Y"]) + float(room["Ені"]) > house_width + 0.001
+    ):
+        outside_rooms.append(str(room["Бөлме"]))
+
+if outside_rooms:
+    st.error(
+        f"Үйдің {house_length:g} × {house_width:g} м шекарасынан шыққан бөлмелер: "
+        + ", ".join(outside_rooms)
+        + ". Өлшемдерін немесе координаталарын түзетіңіз."
+    )
+else:
+    st.success(
+        f"Барлық бөлме {house_length:g} × {house_width:g} м үй шекарасының ішінде."
+    )
+
 if collisions:
     st.warning(
         "Бөлмелер қабаттасып тұр: " + "; ".join(collisions)
@@ -1136,7 +1232,7 @@ else:
 # 18. DXF ФАЙЛЫН ДАЙЫНДАУ
 # =====================================================
 
-def create_dxf(rooms, openings):
+def create_dxf(rooms, openings, house_length=None, house_width=None):
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
 
@@ -1144,6 +1240,15 @@ def create_dxf(rooms, openings):
     doc.layers.new("TEXT", dxfattribs={"color": 2})
     doc.layers.new("DOORS", dxfattribs={"color": 3})
     doc.layers.new("WINDOWS", dxfattribs={"color": 5})
+
+    # Үйдің сыртқы шекарасы
+    if house_length is not None and house_width is not None:
+        msp.add_lwpolyline(
+            [(0, 0), (house_length, 0), (house_length, house_width),
+             (0, house_width)],
+            close=True,
+            dxfattribs={"layer": "ROOMS"}
+        )
 
     # Бөлмелер
     for _, room in rooms.iterrows():
@@ -1241,7 +1346,9 @@ with tab_2d:
 
     fig_2d = create_2d_plot(
         current_rooms,
-        current_openings
+        current_openings,
+        house_length,
+        house_width
     )
 
     st.pyplot(
@@ -1257,7 +1364,7 @@ with tab_3d:
         "Есік пен терезелер әзірге 3D модельге енгізілмеген."
     )
 
-    fig_3d = create_3d_plot(current_rooms)
+    fig_3d = create_3d_plot(current_rooms, house_length, house_width)
 
     st.plotly_chart(
         fig_3d,
@@ -1272,7 +1379,7 @@ with tab_3d:
 st.divider()
 st.subheader("📊 5. Жоба статистикасы")
 
-max_x, max_y = get_house_size(current_rooms)
+max_x, max_y = house_length, house_width
 
 total_area = (
     current_rooms["Ұзындығы"] * current_rooms["Ені"]
@@ -1310,7 +1417,9 @@ st.subheader("📥 6. Жобаны жүктеу")
 
 fig_export = create_2d_plot(
     current_rooms,
-    current_openings
+    current_openings,
+    house_length,
+    house_width
 )
 
 # PNG
@@ -1339,7 +1448,9 @@ pdf_buffer.seek(0)
 # DXF
 dxf_data = create_dxf(
     current_rooms,
-    current_openings
+    current_openings,
+    house_length,
+    house_width
 )
 
 d1, d2, d3 = st.columns(3)
@@ -1384,6 +1495,7 @@ st.markdown(
     """
     **PlanAI — үй жобалаудың бастапқы прототипі.**
 
+    - Үйдің ұзындығы мен ені пайдаланушы тарапынан енгізіледі.
     - Бөлме өлшемдері метрмен беріледі.
     - Бөлмелердің координаталарын кестеден өзгертуге болады.
     - Автоматты туралау жақын қабырғаларды түйістіруге тырысады.
@@ -1394,3 +1506,4 @@ st.markdown(
     Нақты құрылыс алдында жобаны инженер тексеруі керек.
     """
 )
+
