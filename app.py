@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from matplotlib.patches import Arc
 import plotly.graph_objects as go
 import ezdxf
 import io
@@ -51,7 +52,7 @@ COLORS = [
 
 OPENING_COLUMNS = [
     "Түрі", "Бөлме", "Қабырға",
-    "Қашықтық", "Ені", "Биіктігі"
+    "Қашықтық", "Ені", "Биіктігі", "Ашылуы", "Ілмек"
 ]
 
 if "rooms" not in st.session_state:
@@ -512,9 +513,16 @@ def clean_openings(openings, rooms):
     if openings.empty:
         return pd.DataFrame(columns=OPENING_COLUMNS)
 
+    # Бұрынғы жобадан келген есік/терезе жазбаларына жаңа параметрлерді қосу
+    if "Ашылуы" not in openings.columns:
+        openings["Ашылуы"] = "Ішке"
+    if "Ілмек" not in openings.columns:
+        openings["Ілмек"] = "Сол жақ"
     for col in OPENING_COLUMNS:
         if col not in openings.columns:
             raise ValueError(f"«{col}» бағаны табылмады.")
+    openings["Ашылуы"] = openings["Ашылуы"].fillna("Ішке")
+    openings["Ілмек"] = openings["Ілмек"].fillna("Сол жақ")
 
     for col in ["Қашықтық", "Ені", "Биіктігі"]:
         openings[col] = pd.to_numeric(
@@ -648,39 +656,41 @@ def create_2d_plot(rooms, openings, house_length=None, house_width=None):
 
     if not openings.empty:
         for _, opening in openings.iterrows():
-            room_match = rooms[
-                rooms["Бөлме"] == opening["Бөлме"]
-            ]
-
+            room_match = rooms[rooms["Бөлме"] == opening["Бөлме"]]
             if room_match.empty:
                 continue
-
             room = room_match.iloc[0]
             p1, p2 = opening_geometry(room, opening)
-
-            color = (
-                "#159447" if opening["Түрі"] == "Есік"
-                else "#087CC1"
-            )
-
-            ax.plot(
-                [p1[0], p2[0]],
-                [p1[1], p2[1]],
-                color=color,
-                linewidth=5,
-                solid_capstyle="butt",
-                zorder=5
-            )
-
-            ax.text(
-                (p1[0] + p2[0]) / 2,
-                (p1[1] + p2[1]) / 2,
-                "Е" if opening["Түрі"] == "Есік" else "Т",
-                color=color,
-                fontsize=8,
-                ha="center",
-                va="bottom"
-            )
+            color = "#159447" if opening["Түрі"] == "Есік" else "#087CC1"
+            ax.plot([p1[0], p2[0]], [p1[1], p2[1]], color="white", linewidth=7, zorder=5)
+            ax.plot([p1[0], p2[0]], [p1[1], p2[1]], color=color, linewidth=3.5, zorder=6)
+            if opening["Түрі"] == "Терезе":
+                # Терезенің екі параллель сызығы
+                dx, dy = p2[0]-p1[0], p2[1]-p1[1]
+                norm = math.hypot(dx, dy) or 1
+                off = 0.10
+                nx, ny = -dy/norm*off, dx/norm*off
+                ax.plot([p1[0]+nx,p2[0]+nx],[p1[1]+ny,p2[1]+ny],color=color,linewidth=1.4,zorder=7)
+                ax.plot([p1[0]-nx,p2[0]-nx],[p1[1]-ny,p2[1]-ny],color=color,linewidth=1.4,zorder=7)
+            else:
+                # Есіктің ашылу бағыты мен ілмек жағы
+                hinge = p1 if str(opening.get("Ілмек", "Сол жақ")) == "Сол жақ" else p2
+                leaf_end = p2 if hinge == p1 else p1
+                swing_sign = 1 if str(opening.get("Ашылуы", "Ішке")) == "Ішке" else -1
+                vx, vy = leaf_end[0]-hinge[0], leaf_end[1]-hinge[1]
+                if opening["Қабырға"] in ["Төменгі", "Жоғарғы"]:
+                    side = 1 if opening["Қабырға"] == "Төменгі" else -1
+                    cy = hinge[1] + side*swing_sign*float(opening["Ені"])
+                    cx = hinge[0] if abs(vx) < 1e-9 else hinge[0]
+                    ax.plot([hinge[0], hinge[0]+vx],[hinge[1], hinge[1]],color=color,linewidth=1.8,zorder=7)
+                    theta1,theta2 = (0,90) if (side*swing_sign)>0 else (270,360)
+                    ax.add_patch(Arc((hinge[0],hinge[1]),2*float(opening["Ені"]),2*float(opening["Ені"]),angle=0,theta1=theta1,theta2=theta2,color=color,linewidth=1.2,zorder=7))
+                else:
+                    side = 1 if opening["Қабырға"] == "Оң жақ" else -1
+                    ax.plot([hinge[0],hinge[0]],[hinge[1],hinge[1]+vy],color=color,linewidth=1.8,zorder=7)
+                    theta1,theta2 = (0,90) if side*swing_sign>0 else (180,270)
+                    ax.add_patch(Arc((hinge[0],hinge[1]),2*float(opening["Ені"]),2*float(opening["Ені"]),angle=0,theta1=theta1,theta2=theta2,color=color,linewidth=1.2,zorder=7))
+            ax.text((p1[0]+p2[0])/2,(p1[1]+p2[1])/2, "Е" if opening["Түрі"]=="Есік" else "Т", color=color,fontsize=7,ha="center",va="bottom",zorder=8)
 
     ax.set_xlim(-0.5, max_x + 0.5)
     ax.set_ylim(-0.5, max_y + 0.5)
@@ -993,11 +1003,12 @@ if st.button(
 
 
 # =====================================================
-# 15. ЕСІК ПЕН ТЕРЕЗЕ ҚОСУ
+# 15. ЕСІК ПЕН ТЕРЕЗЕ РЕДАКТОРЫ — ДАЙЫН ҮЛГІ + ҚАСИЕТТЕР
 # =====================================================
 
 st.divider()
-st.subheader("🚪 3. Есік пен терезе орналастыру")
+st.subheader("🚪 3. Интерактивті есік пен терезе редакторы")
+st.caption("Дайын үлгіні таңда, бөлмені және қабырғаны көрсет. Орналасуы 2D жоспарда бірден белгіленеді.")
 
 current_rooms = clean_rooms(st.session_state.rooms)
 room_names = current_rooms["Бөлме"].tolist()
@@ -1006,114 +1017,71 @@ if not room_names:
     st.warning("Алдымен бөлме қос.")
 else:
     with st.container(border=True):
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            opening_type = st.selectbox(
-                "Элемент түрі",
-                ["Есік", "Терезе"],
-                key=f"opening_type_{st.session_state.version}"
+        st.markdown("**1. Элемент кітапханасы**")
+        c1, c2 = st.columns(2)
+        with c1:
+            element_template = st.selectbox(
+                "Дайын үлгі",
+                ["🚪 Бір қанатты есік — 900 мм", "🚪 Кең есік — 1200 мм", "🚪 Қос қанатты есік — 1600 мм", "🪟 Бір бөлікті терезе — 1200 мм", "🪟 Кең терезе — 1800 мм", "🪟 Үш бөлікті терезе — 2400 мм", "Өз өлшемім"]
             )
+        with c2:
+            if element_template == "Өз өлшемім":
+                opening_type = st.selectbox("Элемент түрі", ["Есік", "Терезе"], key="custom_opening_type")
+            else:
+                opening_type = "Есік" if "есік" in element_template.lower() else "Терезе"
+                st.info("Есік" if opening_type == "Есік" else "Терезе")
 
-        with col2:
-            selected_room = st.selectbox(
-                "Бөлме",
-                room_names,
-                key=f"opening_room_{st.session_state.version}"
-            )
+        template_widths = {
+            "🚪 Бір қанатты есік — 900 мм": 0.9,
+            "🚪 Кең есік — 1200 мм": 1.2,
+            "🚪 Қос қанатты есік — 1600 мм": 1.6,
+            "🪟 Бір бөлікті терезе — 1200 мм": 1.2,
+            "🪟 Кең терезе — 1800 мм": 1.8,
+            "🪟 Үш бөлікті терезе — 2400 мм": 2.4
+        }
+        default_width = template_widths.get(element_template, 0.9 if opening_type == "Есік" else 1.2)
 
-        with col3:
-            selected_wall = st.selectbox(
-                "Қабырға",
-                WALLS,
-                key=f"opening_wall_{st.session_state.version}"
-            )
+        c3, c4, c5 = st.columns(3)
+        with c3:
+            selected_room = st.selectbox("2. Бөлме", room_names, key="opening_room_select")
+        room_data = current_rooms[current_rooms["Бөлме"] == selected_room].iloc[0]
+        with c4:
+            selected_wall = st.selectbox("3. Қабырға", WALLS, key="opening_wall_select")
+        wall_length = float(room_data["Ұзындығы"] if selected_wall in ["Төменгі", "Жоғарғы"] else room_data["Ені"])
+        max_width = max(0.1, wall_length)
+        with c5:
+            opening_width = st.number_input("Ені (м)", min_value=0.1, max_value=max_width, value=min(default_width,max_width), step=0.1, key=f"opening_width_editor_{element_template}")
 
-        room_data = current_rooms[
-            current_rooms["Бөлме"] == selected_room
-        ].iloc[0]
+        c6, c7, c8 = st.columns(3)
+        with c6:
+            opening_height = st.number_input("Биіктігі (м)", min_value=0.1, max_value=4.0, value=2.1 if opening_type=="Есік" else 1.2, step=0.1, key=f"opening_height_editor_{element_template}")
+        with c7:
+            max_offset = max(0.0, wall_length-float(opening_width))
+            opening_offset = st.number_input("Қабырға басынан қашықтық (м)", min_value=0.0, max_value=max_offset, value=min(0.5,max_offset), step=0.1, key="opening_offset_editor")
+        with c8:
+            if opening_type == "Есік":
+                opening_swing = st.selectbox("Ашылу бағыты", ["Ішке", "Сыртқа"], key="opening_swing_editor")
+                hinge_side = st.selectbox("Ілмек жағы", ["Сол жақ", "Оң жақ"], key="opening_hinge_editor")
+            else:
+                opening_swing = "—"
+                hinge_side = "—"
+                st.caption("Терезе: екі сызықпен белгіленеді")
 
-        wall_length = (
-            float(room_data["Ұзындығы"])
-            if selected_wall in ["Төменгі", "Жоғарғы"]
-            else float(room_data["Ені"])
-        )
-
-        default_width = 0.9 if opening_type == "Есік" else 1.2
-        default_width = min(default_width, wall_length)
-
-        col4, col5, col6 = st.columns(3)
-
-        with col4:
-            opening_width = st.number_input(
-                "Ені (м)",
-                min_value=0.1,
-                max_value=float(wall_length),
-                value=float(default_width),
-                step=0.1,
-                key=f"opening_width_{st.session_state.version}"
-            )
-
-        with col5:
-            default_height = 2.1 if opening_type == "Есік" else 1.2
-
-            opening_height = st.number_input(
-                "Биіктігі (м)",
-                min_value=0.1,
-                max_value=4.0,
-                value=float(default_height),
-                step=0.1,
-                key=f"opening_height_{st.session_state.version}"
-            )
-
-        with col6:
-            max_offset = max(
-                0.0,
-                float(wall_length) - float(opening_width)
-            )
-
-            opening_offset = st.number_input(
-                "Қабырға басынан қашықтық (м)",
-                min_value=0.0,
-                max_value=float(max_offset),
-                value=0.0,
-                step=0.1,
-                key=f"opening_offset_{st.session_state.version}"
-            )
-
-        if st.button(
-            "➕ Есік / терезе қосу",
-            use_container_width=True
-        ):
+        if st.button("➕ Жоспарға орналастыру", type="primary", use_container_width=True):
             new_opening = pd.DataFrame([{
-                "Түрі": opening_type,
-                "Бөлме": selected_room,
-                "Қабырға": selected_wall,
-                "Қашықтық": opening_offset,
-                "Ені": opening_width,
-                "Биіктігі": opening_height
+                "Түрі": opening_type, "Бөлме": selected_room, "Қабырға": selected_wall,
+                "Қашықтық": opening_offset, "Ені": opening_width, "Биіктігі": opening_height,
+                "Ашылуы": opening_swing, "Ілмек": hinge_side
             }])
-
             try:
-                combined = pd.concat(
-                    [st.session_state.openings, new_opening],
-                    ignore_index=True
-                )
-
-                st.session_state.openings = clean_openings(
-                    combined,
-                    current_rooms
-                )
-
+                combined = pd.concat([st.session_state.openings, new_opening], ignore_index=True)
+                st.session_state.openings = clean_openings(combined, current_rooms)
                 st.session_state.version += 1
-                st.success(f"{opening_type} қосылды.")
+                st.success(f"{opening_type} жоспарға орналастырылды.")
                 st.rerun()
-
             except Exception as e:
-                st.error(f"Қосу қатесі: {e}")
+                st.error(f"Орналастыру қатесі: {e}")
 
-
-# =====================================================
 # 16. ЕСІК ПЕН ТЕРЕЗЕ КЕСТЕСІ
 # =====================================================
 
@@ -1151,9 +1119,13 @@ else:
                 step=0.1
             ),
             "Биіктігі": st.column_config.NumberColumn(
-                "Биіктігі (м)",
-                min_value=0.1,
-                step=0.1
+                "Биіктігі (м)", min_value=0.1, step=0.1
+            ),
+            "Ашылуы": st.column_config.SelectboxColumn(
+                "Ашылуы", options=["Ішке", "Сыртқа", "—"]
+            ),
+            "Ілмек": st.column_config.SelectboxColumn(
+                "Ілмек", options=["Сол жақ", "Оң жақ", "—"]
             )
         }
     )
@@ -1296,11 +1268,26 @@ def create_dxf(rooms, openings, house_length=None, house_width=None):
             else "WINDOWS"
         )
 
-        msp.add_line(
-            p1,
-            p2,
-            dxfattribs={"layer": layer}
-        )
+        msp.add_line(p1, p2, dxfattribs={"layer": layer})
+        if opening["Түрі"] == "Терезе":
+            dx, dy = p2[0]-p1[0], p2[1]-p1[1]
+            norm = math.hypot(dx, dy) or 1
+            nx, ny = -dy/norm*0.10, dx/norm*0.10
+            msp.add_line((p1[0]+nx,p1[1]+ny),(p2[0]+nx,p2[1]+ny),dxfattribs={"layer":"WINDOWS"})
+            msp.add_line((p1[0]-nx,p1[1]-ny),(p2[0]-nx,p2[1]-ny),dxfattribs={"layer":"WINDOWS"})
+        else:
+            hinge = p1 if str(opening.get("Ілмек", "Сол жақ")) == "Сол жақ" else p2
+            leaf_end = p2 if hinge == p1 else p1
+            msp.add_line(hinge, leaf_end, dxfattribs={"layer":"DOORS"})
+            radius = float(opening["Ені"])
+            # DXF доға: ашылу бағытын шартты түрде көрсету
+            if opening["Қабырға"] in ["Төменгі", "Жоғарғы"]:
+                base = 0 if opening["Қабырға"] == "Төменгі" else 180
+            else:
+                base = 90 if opening["Қабырға"] == "Оң жақ" else 270
+            if str(opening.get("Ашылуы", "Ішке")) == "Сыртқа":
+                base = (base + 180) % 360
+            msp.add_arc(center=hinge, radius=radius, start_angle=base, end_angle=base+90, dxfattribs={"layer":"DOORS"})
 
         msp.add_text(
             f"{opening['Түрі']} {float(opening['Ені']):.2f}m",
@@ -1506,4 +1493,3 @@ st.markdown(
     Нақты құрылыс алдында жобаны инженер тексеруі керек.
     """
 )
-
