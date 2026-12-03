@@ -393,81 +393,121 @@ def arrange_rooms(df, house_length, house_width):
 
 
 def generate_ai_rooms(prompt, api_key, house_length, house_width):
-    """Gemini-ден берілген сыртқы өлшемдерге сай бөлмелер тізімін сұрайды."""
-
-    model_name = "gemini-2.5-flash"
+    """Gemini сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
+    model_name = "gemini-3.5-flash-lite"
     try:
-        model_name = str(
-            st.secrets.get("GEMINI_MODEL", model_name)
-        ).strip()
+        configured_model = st.secrets.get("GEMINI_MODEL")
+        if configured_model:
+            candidate_model = str(configured_model).strip()
+            # Ескі, қолжетімсіз модель атауы конфигурацияда қалып қойса да,
+            # жаңа ұсынылған модельді қолданамыз.
+            if candidate_model and candidate_model != "gemini-2.5-flash":
+                model_name = candidate_model
     except Exception:
         pass
 
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY көрсетілмеген.")
+
     client = genai.Client(api_key=api_key)
+    user_request = (prompt or "").strip()
+    if not user_request:
+        user_request = "Ыңғайлы, функционалды бір қабатты тұрғын үй жоспарын жаса."
 
     instruction = f"""
-Сен кәсіби сәулетші-жобалаушы көмекшісің.
+Сен тәжірибелі сәулетші-жобалаушы және тұрғын үй кеңістігін жоспарлау маманысың.
+Пайдаланушының еркін мәтіндегі тапсырмасын мұқият талда. Тек бір ғана дайын үлгіні
+қайталама; әр сұранысқа сәйкес бөлмелердің құрамы мен өлшемдерін жеке таңда.
 
-ҮЙДІҢ НАҚТЫ СЫРТҚЫ ӨЛШЕМДЕРІ:
-- Ұзындығы: {house_length} метр
-- Ені: {house_width} метр
+ҮЙДІҢ СЫРТҚЫ ШЕКАРАСЫ (өзгертуге болмайды):
+Ұзындығы: {float(house_length):g} м
+Ені: {float(house_width):g} м
 
-Пайдаланушының талаптары:
-{prompt}
+ПАЙДАЛАНУШЫНЫҢ ТАПСЫРМАСЫ:
+{user_request}
 
-МІНДЕТТІ ШАРТТАР:
-1. Жоғарыдағы ұзындық пен ен — өзгертуге болмайтын нақты шекара.
-2. Барлық бөлмелер осы шекараның ішіне толық сыюы керек.
-3. Бөлмелердің ұзындығы {house_length} метрден, ені {house_width} метрден аспасын.
-4. 5–9 бөлме ұсын. Пайдаланушы нақты бөлме санын/түрін жазса, соны басшылыққа ал.
-5. Бөлмелердің өлшемдері шынайы болсын және бір-біріне сыйымды жоспар құруға мүмкіндік берсін.
-6. Тек бөлмелер тізімін қайтар; координаталарды бағдарлама өзі есептейді.
+ЖОСПАРЛАУ ЕРЕЖЕЛЕРІ:
+1. Пайдаланушы атаған бөлмелерді, олардың санын, қабат/гараж/терраса/кабинет/
+   гардероб/қойма сияқты арнайы талаптарды мүмкіндігінше толық орында.
+2. Пайдаланушы нақты бөлме санын көрсетсе, оны өзгертпе. Көрсетпесе, үй көлеміне
+   сай қажетті бөлмелерді өзің таңда; 5–9 бөлмемен шектелме.
+3. Пайдаланушы бөлме өлшемдерін көрсетсе, сол өлшемдерді сақта. Көрсетпесе,
+   бөлме мақсатына сай шынайы өлшем таңда.
+4. Барлық бөлмелердің аудандарының қосындысы үйдің жалпы ауданынан аспасын.
+   Бөлмелерді берілген үй габаритіне орналастыруға болатын өлшемдер таңда.
+5. Ұзындық пен енді шатастырма: бөлме өлшемдері оң сан болсын. Әр бөлменің
+   ұзындығы үй ұзындығынан, ені үй енінен аспасын. Қажет болса бөлмені бұруға
+   болатын өлшем бер.
+6. Ешбір бөлмені пайдаланушы сұрамағандықтан ғана алып тастама. Сұраныс
+   физикалық тұрғыдан сыймаса, JSON ішіндегі "notes" өрісінде нақты себебін жаз.
+7. Тек бөлме тізімін қайтар. Координаталарды бағдарлама өзі есептейді.
 
-Тек мына JSON құрылымында жауап бер:
+МІНДЕТТІ JSON ПІШІМІ (JSON-нан тыс мәтін қоспа):
 {{
   "rooms": [
-    {{"name": "Қонақ бөлме", "length": 5.0, "width": 4.0}},
-    {{"name": "Ас үй", "length": 3.0, "width": 3.0}}
-  ]
+    {{"name": "Қонақ бөлме", "length": 5.0, "width": 4.0}}
+  ],
+  "notes": "Қажет болса қысқаша ескерту, әйтпесе бос жол"
 }}
-
-JSON-нан басқа түсініктеме жазба.
 """
 
     response = client.models.generate_content(
         model=model_name,
-        contents=instruction
+        contents=instruction,
+        config={"response_mime_type": "application/json"}
     )
 
-    answer = response.text
+    answer = getattr(response, "text", None)
     if not answer:
-        raise ValueError("Gemini бос жауап қайтарды.")
+        raise ValueError("Gemini бос жауап қайтарды. Сұранысты қысқартып қайта көріңіз.")
 
     answer = answer.strip()
-    answer = re.sub(r"^```json\\s*", "", answer, flags=re.IGNORECASE)
-    answer = re.sub(r"^```\\s*", "", answer)
-    answer = re.sub(r"\\s*```$", "", answer)
+    answer = re.sub(r"^```(?:json)?\s*", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"\s*```$", "", answer)
+    # Кейбір модель жауаптарына JSON-ның алды/соңына түсіндірме қосылып кетсе,
+    # бірінші толық объектіні бөліп аламыз.
+    if not answer.startswith("{"):
+        match = re.search(r"\{[\s\S]*\}", answer)
+        if not match:
+            raise ValueError("Gemini жауабынан JSON табылмады.")
+        answer = match.group(0)
 
-    data = json.loads(answer)
-    if "rooms" not in data or not data["rooms"]:
-        raise ValueError("Gemini жауабында бөлмелер табылмады.")
+    try:
+        data = json.loads(answer)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Gemini жарамсыз JSON қайтарды: {exc}") from exc
+
+    rooms_data = data.get("rooms") if isinstance(data, dict) else None
+    if not isinstance(rooms_data, list) or not rooms_data:
+        note = data.get("notes", "") if isinstance(data, dict) else ""
+        raise ValueError(note or "Gemini жауабында бөлмелер тізімі жоқ.")
 
     result = []
-    for item in data["rooms"]:
+    for index, item in enumerate(rooms_data, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"{index}-бөлменің дерек пішімі қате.")
+        name = item.get("name", item.get("Бөлме"))
+        length = item.get("length", item.get("Ұзындығы"))
+        width = item.get("width", item.get("Ені"))
+        if name is None or length is None or width is None:
+            raise ValueError(f"{index}-бөлмеде атауы, ұзындығы немесе ені жоқ.")
         result.append({
-            "Бөлме": str(item["name"]),
-            "Ұзындығы": float(item["length"]),
-            "Ені": float(item["width"]),
+            "Бөлме": str(name).strip(),
+            "Ұзындығы": float(length),
+            "Ені": float(width),
             "X": 0.0,
             "Y": 0.0
         })
 
     ai_df = clean_rooms(pd.DataFrame(result))
-    if len(ai_df) > 12:
-        ai_df = ai_df.iloc[:12].copy()
+    if ai_df.empty:
+        raise ValueError("Gemini бос бөлме жоспарын жасады.")
 
-    return arrange_rooms(ai_df, house_length, house_width)
-
+    plan = arrange_rooms(ai_df, house_length, house_width)
+    collisions = check_collisions(plan)
+    if collisions:
+        raise ValueError("Жоспарда бөлмелер қабаттасып тұр: " + ", ".join(collisions))
+    return plan
 
 def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
     """Gemini қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
@@ -1557,4 +1597,3 @@ st.markdown(
     Нақты құрылыс алдында жобаны инженер тексеруі керек.
     """
 )
-
