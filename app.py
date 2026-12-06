@@ -33,16 +33,20 @@ st.caption("Үй өлшемін өзіңіз енгізіңіз, AI жоспар
 # =====================================================
 
 DEFAULT_ROOMS = [
-    {"Бөлме": "Қонақ бөлме", "Ұзындығы": 6.0, "Ені": 5.0, "X": 0.0, "Y": 0.0},
-    {"Бөлме": "Ас үй", "Ұзындығы": 4.0, "Ені": 5.0, "X": 6.0, "Y": 0.0},
-    {"Бөлме": "Жатын бөлме 1", "Ұзындығы": 5.0, "Ені": 5.0, "X": 10.0, "Y": 0.0},
-    {"Бөлме": "Жатын бөлме 2", "Ұзындығы": 5.0, "Ені": 5.0, "X": 15.0, "Y": 0.0},
+    # Төменгі қатар (Дәлізге түйіседі)
+    {"Бөлме": "Қонақ бөлме", "Ұзындығы": 6.0, "Ені": 4.0, "X": 0.0, "Y": 0.0},
+    {"Бөлме": "Ас үй", "Ұзындығы": 4.0, "Ені": 4.0, "X": 6.0, "Y": 0.0},
+    {"Бөлме": "Жатын бөлме 1", "Ұзындығы": 5.0, "Ені": 4.0, "X": 10.0, "Y": 0.0},
+    {"Бөлме": "Жатын бөлме 2", "Ұзындығы": 5.0, "Ені": 4.0, "X": 15.0, "Y": 0.0},
 
-    {"Бөлме": "Дәліз", "Ұзындығы": 4.0, "Ені": 5.0, "X": 0.0, "Y": 5.0},
-    {"Бөлме": "Жуынатын бөлме", "Ұзындығы": 3.0, "Ені": 5.0, "X": 4.0, "Y": 5.0},
-    {"Бөлме": "Жатын бөлме 3", "Ұзындығы": 5.0, "Ені": 5.0, "X": 7.0, "Y": 5.0},
-    {"Бөлме": "Қойма", "Ұзындығы": 3.0, "Ені": 5.0, "X": 12.0, "Y": 5.0},
-    {"Бөлме": "Кір жуатын бөлме", "Ұзындығы": 5.0, "Ені": 5.0, "X": 15.0, "Y": 5.0},
+    # Орталық дәліз — барлық бөлмелерді бір-бірімен байланыстырады
+    {"Бөлме": "Дәліз", "Ұзындығы": 20.0, "Ені": 2.0, "X": 0.0, "Y": 4.0},
+
+    # Жоғарғы қатар (Дәлізге түйіседі)
+    {"Бөлме": "Жуынатын бөлме", "Ұзындығы": 4.0, "Ені": 4.0, "X": 0.0, "Y": 6.0},
+    {"Бөлме": "Жатын бөлме 3", "Ұзындығы": 6.0, "Ені": 4.0, "X": 4.0, "Y": 6.0},
+    {"Бөлме": "Қойма", "Ұзындығы": 4.0, "Ені": 4.0, "X": 10.0, "Y": 6.0},
+    {"Бөлме": "Кір жуатын бөлме", "Ұзындығы": 6.0, "Ені": 4.0, "X": 14.0, "Y": 6.0},
 ]
 
 COLORS = [
@@ -277,68 +281,206 @@ def create_default_plan(length=20.0, width=10.0):
     """
     Үйдің сыртқы өлшемі: ұзындығы 20 м, ені 10 м.
     Бөлмелер өлшемдері берілген үй өлшеміне бейімделеді.
+    Дәліз үйдің ортасында, бүкіл ұзындық бойымен өтеді және
+    жоғарғы мен төменгі қатардағы барлық бөлмемен түйіседі.
     """
 
     if length <= 0 or width <= 0:
         raise ValueError("Үй өлшемдері нөлден үлкен болуы керек.")
 
-    first_row = width / 2
-    second_row = width - first_row
+    corridor_h = min(2.0, max(1.2, width * 0.2))
+    if corridor_h > width * 0.4:
+        corridor_h = width * 0.2
+    row_h = (width - corridor_h) / 2
 
-    first_lengths = [
-        length * 0.30,
-        length * 0.20,
-        length * 0.25,
-        length * 0.25
+    bottom = [
+        ("Қонақ бөлме", 0.30),
+        ("Ас үй", 0.20),
+        ("Жатын бөлме 1", 0.25),
+        ("Жатын бөлме 2", 0.25),
     ]
-
-    second_lengths = [
-        length * 0.20,
-        length * 0.15,
-        length * 0.25,
-        length * 0.15,
-        length * 0.25
+    top = [
+        ("Жуынатын бөлме", 0.20),
+        ("Жатын бөлме 3", 0.30),
+        ("Қойма", 0.20),
+        ("Кір жуатын бөлме", 0.30),
     ]
 
     rooms = []
-    x = 0.0
 
-    first_names = [
-        "Қонақ бөлме", "Ас үй",
-        "Жатын бөлме 1", "Жатын бөлме 2"
-    ]
+    def add_row(items, y, height):
+        x = 0.0
+        for number, (name, share) in enumerate(items):
+            room_length = (
+                length - x if number == len(items) - 1
+                else length * share
+            )
+            rooms.append({
+                "Бөлме": name,
+                "Ұзындығы": room_length,
+                "Ені": height,
+                "X": x,
+                "Y": y
+            })
+            x += room_length
 
-    for name, room_length in zip(first_names, first_lengths):
-        rooms.append({
-            "Бөлме": name,
-            "Ұзындығы": room_length,
-            "Ені": first_row,
-            "X": x,
-            "Y": 0.0
-        })
-        x += room_length
+    add_row(bottom, 0.0, row_h)
 
-    x = 0.0
+    rooms.append({
+        "Бөлме": "Дәліз",
+        "Ұзындығы": length,
+        "Ені": corridor_h,
+        "X": 0.0,
+        "Y": row_h
+    })
 
-    second_names = [
-        "Дәліз", "Жуынатын бөлме",
-        "Жатын бөлме 3", "Қойма",
-        "Кір жуатын бөлме"
-    ]
+    add_row(top, row_h + corridor_h, width - row_h - corridor_h)
 
-    for name, room_length in zip(second_names, second_lengths):
-        rooms.append({
-            "Бөлме": name,
-            "Ұзындығы": room_length,
-            "Ені": second_row,
-            "X": x,
-            "Y": first_row
-        })
-        x += room_length
+    return clean_rooms(pd.DataFrame(rooms))
 
-    return clean_rooms(pd.DataFrame(rooms))# =====================================================
+
+# =====================================================
 # 6. GEMINI AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
 # =====================================================
+
+CORRIDOR_KEYWORDS = ("дәліз", "коридор")
+
+
+def find_corridor_index(df):
+    """Кестедегі бірінші «Дәліз» бөлмесінің индексін қайтарады (жоқ болса None)."""
+    for idx in range(len(df)):
+        name = str(df.loc[idx, "Бөлме"]).strip().lower()
+        if any(word in name for word in CORRIDOR_KEYWORDS):
+            return idx
+    return None
+
+
+def rooms_touching_corridor(df):
+    """Дәлізбен ортақ қабырғасы жоқ бөлмелердің атауларын қайтарады."""
+    df = clean_rooms(df)
+    idx = find_corridor_index(df)
+    if idx is None:
+        return []
+    c = df.loc[idx]
+    cx, cy = float(c["X"]), float(c["Y"])
+    cl, cw = float(c["Ұзындығы"]), float(c["Ені"])
+    isolated = []
+    for j in range(len(df)):
+        if j == idx:
+            continue
+        r = df.loc[j]
+        rx, ry = float(r["X"]), float(r["Y"])
+        rl, rw = float(r["Ұзындығы"]), float(r["Ені"])
+        x_overlap = min(cx + cl, rx + rl) - max(cx, rx)
+        y_overlap = min(cy + cw, ry + rw) - max(cy, ry)
+        touch_h = abs(ry - (cy + cw)) < 0.01 or abs(ry + rw - cy) < 0.01
+        touch_v = abs(rx - (cx + cl)) < 0.01 or abs(rx + rl - cx) < 0.01
+        if (touch_h and x_overlap > 0.5) or (touch_v and y_overlap > 0.5):
+            continue
+        isolated.append(str(r["Бөлме"]))
+    return isolated
+
+
+def arrange_rooms_with_corridor(df, corridor_idx, house_length, house_width):
+    """Дәлізді үйдің ұзын жағы бойымен орталыққа қойып, қалған бөлмелерді
+    оның екі жағына орналастырады. Әр бөлме дәлізбен түйісіп тұрады,
+    сондықтан дәліз барлық бөлмені бір-бірімен байланыстырады."""
+    L, W = float(house_length), float(house_width)
+    transposed = L < W
+    if transposed:
+        L, W = W, L  # есептеуді «көлденең дәліз» түрінде жүргіземіз
+
+    others = [i for i in range(len(df)) if i != corridor_idx]
+
+    req = {}
+    for i in others:
+        a = float(df.loc[i, "Ұзындығы"])
+        b = float(df.loc[i, "Ені"])
+        run, depth = (b, a) if transposed else (a, b)
+        req[i] = (max(run, 0.1), max(depth, 0.1))
+
+    ca = float(df.loc[corridor_idx, "Ұзындығы"])
+    cb = float(df.loc[corridor_idx, "Ені"])
+    corridor_h = min(2.0, max(1.2, min(ca, cb)))
+
+    # Бөлмелерді реті бұзылмай екі жаққа бөлеміз (ұзындық бойынша тепе-тең).
+    n = len(others)
+    if n == 1:
+        split = 1
+    else:
+        total = sum(req[i][0] for i in others)
+        split, best, acc = 1, None, 0.0
+        for k in range(1, n):
+            acc += req[others[k - 1]][0]
+            diff = abs(acc - total / 2)
+            if best is None or diff < best:
+                split, best = k, diff
+    groups = [g for g in (others[:split], others[split:]) if g]
+
+    available = W - corridor_h
+    depths = [max(req[i][1] for i in g) for g in groups]
+    heights = [available * d / sum(depths) for d in depths]
+    if len(groups) == 2 and any(h < 1.2 for h in heights):
+        heights = [available / 2, available / 2]
+    if any(h < 1.2 for h in heights):
+        raise ValueError(
+            "Бөлмелер саны мен өлшемдері берілген үйге саңылаусыз "
+            "орналастыруға тым тығыз. Үй өлшемін үлкейтіңіз немесе "
+            "бөлмелер санын/талаптарын азайтыңыз."
+        )
+
+    # Блоктар төменнен жоғары: төменгі қатар → дәліз → жоғарғы қатар.
+    blocks = [("rooms", groups[0], heights[0]), ("corridor", None, corridor_h)]
+    if len(groups) == 2:
+        blocks.append(("rooms", groups[1], heights[1]))
+
+    frame = {}
+    y = 0.0
+    for number, (kind, members, height) in enumerate(blocks):
+        if number == len(blocks) - 1:
+            height = W - y  # сыртқы шекараға дәл жеткіземіз
+        if kind == "corridor":
+            frame[corridor_idx] = (0.0, y, L, height)
+        else:
+            runs = [req[i][0] for i in members]
+            scale = L / sum(runs)
+            if any(r * scale < 1.2 for r in runs):
+                raise ValueError(
+                    "Бір қатарға бөлмелер тым көп: олар дәліздің жанына "
+                    "сыймайды. Үй ұзындығын үлкейтіңіз немесе бөлме санын азайтыңыз."
+                )
+            x = 0.0
+            for pos, i in enumerate(members):
+                room_len = L - x if pos == len(members) - 1 else runs[pos] * scale
+                frame[i] = (x, y, room_len, height)
+                x += room_len
+        y += height
+
+    result = df.copy()
+    for col in ["Ұзындығы", "Ені", "X", "Y"]:
+        result[col] = result[col].astype(float)
+    for i, (fx, fy, flen, fdep) in frame.items():
+        if transposed:
+            result.loc[i, "X"], result.loc[i, "Y"] = fy, fx
+            result.loc[i, "Ұзындығы"], result.loc[i, "Ені"] = fdep, flen
+        else:
+            result.loc[i, "X"], result.loc[i, "Y"] = fx, fy
+            result.loc[i, "Ұзындығы"], result.loc[i, "Ені"] = flen, fdep
+
+    result = clean_rooms(result)
+    if check_collisions(result):
+        raise ValueError("Автоматты орналастыруда бөлмелер қабаттасып кетті.")
+    HL, HW = float(house_length), float(house_width)
+    for _, room in result.iterrows():
+        if (room["X"] < -0.001 or room["Y"] < -0.001 or
+            room["X"] + room["Ұзындығы"] > HL + 0.001 or
+            room["Y"] + room["Ені"] > HW + 0.001):
+            raise ValueError("Бөлмелердің бірі үйдің сыртқы шекарасынан асып кетті.")
+    room_area = float((result["Ұзындығы"] * result["Ені"]).sum())
+    if abs(room_area - HL * HW) > max(0.01, HL * HW * 0.0001):
+        raise ValueError("Бөлмелер үй аумағын толық жаппай тұр; бос орын қалды.")
+    return result
+
 
 def arrange_rooms(df, house_length, house_width):
     """Бөлмелерді сыртқы шекара ішінде саңылаусыз, түйісетін қатарларға жинайды.
@@ -354,6 +496,13 @@ def arrange_rooms(df, house_length, house_width):
         raise ValueError("Үйдің ұзындығы мен ені нөлден үлкен болуы керек.")
     if df.empty:
         raise ValueError("Орналастыратын бөлмелер тізімі бос.")
+
+    # «Дәліз» болса, оны орталыққа қойып, барлық бөлмені соған түйістіреміз.
+    corridor_idx = find_corridor_index(df)
+    if corridor_idx is not None and len(df) >= 2:
+        return arrange_rooms_with_corridor(
+            df, corridor_idx, house_length, house_width
+        )
 
     # Бір қатарға бөлмелерді бастапқы ұзындықтары бойынша сыйғанша жинаймыз.
     rows = []
@@ -590,7 +739,10 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 7. Тек бөлме тізімін қайтар. Координаталарды бағдарлама өзі есептейді.
 8. Бөлмелерді бір-біріне қабырғалары тиіп тұратындай етіп, қатар-қатар
    орналастыруға болатын ретпен бер. Бөлмелер арасында бос дәліз/саңылау
-   қалдырма; дәліз керек болса, оны жеке «Дәліз» бөлмесі ретінде қос.
+   қалдырма; дәліз керек болса, оны жеке «Дәліз» бөлмесі ретінде қос
+   (атауы дәл «Дәліз», тек бір рет). Бағдарлама дәлізді үйдің ортасына
+   қойып, қалған барлық бөлмені оның екі жағына түйістіреді, сондықтан
+   дәліз бөлмелерді бір-бірімен байланыстырады.
 9. Үйдің сыртқы шекарасынан ешбір бөлме шықпасын. Бөлмелердің жалпы
    орналасуы үйдің ішкі ауданын толық жапсын; сыртта қалған аймақ болмауы керек.
 10. Бөлмелердің өлшемдері ұсыныс ретінде беріледі: бағдарлама шекараны
