@@ -442,6 +442,81 @@ def arrange_rooms(df, house_length, house_width):
     return result
 
 
+def add_connected_hall_space(plan, house_length, house_width):
+    """Дәлізге жанасатын ірі бос тікбұрыштарды қосымша ортақ холл ретінде белгілейді.
+
+    Бұл бөлмелерді созбайды және бос аумақтың бәрін жалған түрде толтырмайды.
+    Дәлізге қосылмаған немесе тым тар қалдықтар бос/резерв аймақ болып қалады.
+    """
+    plan = plan.copy().reset_index(drop=True)
+    L, W = float(house_length), float(house_width)
+    xs = sorted(set([0.0, L] + [float(v) for v in plan["X"]] +
+                    [float(v) for v in (plan["X"] + plan["Ұзындығы"])]))
+    ys = sorted(set([0.0, W] + [float(v) for v in plan["Y"]] +
+                    [float(v) for v in (plan["Y"] + plan["Ені"])]))
+    if len(xs) < 2 or len(ys) < 2:
+        return plan
+
+    # Бос ұяшықтарды горизонталь жолақтарға біріктіреміз.
+    runs = []
+    for yi in range(len(ys) - 1):
+        y0, y1 = ys[yi], ys[yi + 1]
+        active = None
+        for xi in range(len(xs) - 1):
+            x0, x1 = xs[xi], xs[xi + 1]
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            occupied = any(
+                float(r["X"]) - 1e-6 <= cx <= float(r["X"] + r["Ұзындығы"]) + 1e-6
+                and float(r["Y"]) - 1e-6 <= cy <= float(r["Y"] + r["Ені"]) + 1e-6
+                for _, r in plan.iterrows()
+            )
+            if not occupied and active is None:
+                active = [x0, x1, y0, y1]
+            elif not occupied and active is not None:
+                active[1] = x1
+            elif occupied and active is not None:
+                runs.append(tuple(active)); active = None
+        if active is not None:
+            runs.append(tuple(active))
+
+    # Бірдей X аралығы бар көршілес жолақтарды тігінен біріктіреміз.
+    merged = []
+    for rect in runs:
+        found = None
+        for i, old in enumerate(merged):
+            if abs(old[0] - rect[0]) < 1e-6 and abs(old[1] - rect[1]) < 1e-6 and abs(old[3] - rect[2]) < 1e-6:
+                found = i; break
+        if found is None:
+            merged.append(list(rect))
+        else:
+            merged[found][3] = rect[3]
+
+    hall_ids = [i for i, n in enumerate(plan["Бөлме"].astype(str).str.lower())
+                if "дәліз" in n or "холл" in n or "кіреберіс" in n or "тамбур" in n]
+    candidates = sorted(merged, key=lambda r: (r[1]-r[0])*(r[3]-r[2]), reverse=True)
+    added = []
+    for x0, x1, y0, y1 in candidates:
+        dx, dy = x1-x0, y1-y0
+        if min(dx, dy) < 1.1 or dx*dy < 2.0:
+            continue
+        touches_hall = False
+        for i in hall_ids:
+            r = plan.iloc[i]
+            overlap_y = min(y1, r["Y"]+r["Ені"]) - max(y0, r["Y"])
+            overlap_x = min(x1, r["X"]+r["Ұзындығы"]) - max(x0, r["X"])
+            if ((abs(x0-(r["X"]+r["Ұзындығы"])) < 0.26 or abs(x1-r["X"]) < 0.26) and overlap_y >= 0.6) or \
+               ((abs(y0-(r["Y"]+r["Ені"])) < 0.26 or abs(y1-r["Y"]) < 0.26) and overlap_x >= 0.6):
+                touches_hall = True; break
+        if not touches_hall:
+            continue
+        added.append({"Бөлме": "Холл / ортақ қозғалыс аймағы", "Ұзындығы": dx,
+                      "Ені": dy, "X": x0, "Y": y0})
+        # Келесі бос тікбұрыш осы жаңа холлға да жанаса алады.
+        hall_ids.append(len(plan) + len(added) - 1)
+        plan = pd.concat([plan, pd.DataFrame([added[-1]])], ignore_index=True)
+    return clean_rooms(plan)
+
+
 def auto_repair_rooms(df, house_length, house_width):
     """Шекарадан шыққан/қабаттасқан бөлмелерді автоматты түрде қайта орналастырады."""
     df = clean_rooms(df).reset_index(drop=True)
@@ -628,8 +703,9 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
      пропорционалды созба. Әр бөлменің өлшемі оның функциясына сай сақталсын.
    - Бірдей өлшемді барлық бөлмеге беруге қатаң тыйым салынады: әр бөлменің
      ауданы функциясына қарай бөлек есептелсін.
-   - Үйдің пайдалы ішкі ауданының кемінде 75%-ын нақты бөлмелер мен дәліз
-     алып жатсын. Үйдің жартысын бос қалдырып, бөлмелерді бір бұрышқа жинама.
+   - Бөлмелер мен дәлізді үй габаритіне логикалық таратып орналастыр.
+     75% сияқты қатаң аудан шегін қолданба: пайдаланушы сұрамаған бөлмені
+     ойдан қоспа және бөлме өлшемдерін аудан пайызын толтыру үшін созба.
    - Үйдің оң/сол жақ бөліктерін, ортасын және кіреберіс бағытын пайдаланып,
      жоспарды бүкіл габаритке біркелкі әрі логикалық тарат.
    - Дәліз тек жеке бөлме атауы болып қалмасын: ол кіреберіс пен жатын,
@@ -675,7 +751,10 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 ҚАЙТА ЖОБАЛАУ ТАЛАПТАРЫ:
 - Барлық бөлмелерді үйдің бүкіл аумағына логикалық таратып орналастыр.
 - Бөлмелердің өлшемдерін бірдей қылма; функциясына сай нақтыла.
-- Үй ауданының кемінде 75%-ын функционалдық бөлмелермен қамты.
+- Бөлмелерді үйдің габаритіне логикалық таратып орналастыр, бірақ аудан пайызын
+  толтыру үшін бөлмелерді созба және ойдан қойма/дәліз қоспа.
+- Нақты бос кеңістік қалса, оны notes ішінде м² түрінде көрсет; оны автоматты
+  түрде жеке бөлме деп атауға болмайды.
 - Дәліз кіреберіспен және негізгі бөлмелерге апаратын жолдармен жанассын.
 - Координаталарды нақты қайта есепте. Бұрынғы қате координаталарды көшірме.
 """
@@ -762,16 +841,17 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
                     if min(a, b) < 2.4 or area < 7.2:
                         raise ValueError("Асүй тым кішкентай; кемінде шамамен 2.4×3.0 м жаса.")
 
-            # Үйдің едәуір бөлігі пайдаланылмай қалмауы керек.
+            # Үй ауданының аз қамтылуы өздігінен қате емес: қабырға,
+            # инженерлік/техникалық аймақ және жоспарланбаған резерв болуы мүмкін.
+            # Бұрынғы 72% қатаң шегі дұрыс жоспарларды негізсіз қабылдамай тастайтын.
+            # Енді бос аумақты өлшеп, тек дәлізге тікелей жалғасатын ірі
+            # тікбұрышты бос бөліктерді қосымша холл ретінде белгілейміз.
             house_area = float(house_length) * float(house_width)
             used_area = float((plan["Ұзындығы"] * plan["Ені"]).sum())
-            utilization = used_area / house_area if house_area else 0
-            if utilization < 0.72:
-                raise ValueError(
-                    f"Бөлмелер үй ауданының тек {utilization:.0%}-ын алып тұр. "
-                    "Үйдің үлкен бөлігі бос қалған; бөлмелерді бүкіл габаритке таратып, "
-                    "қалған пайдалы орынды холл/дәліз/қойма сияқты нақты кеңістікке бөл."
-                )
+            utilization = used_area / house_area if house_area else 0.0
+            plan.attrs["utilization"] = utilization
+            plan.attrs["unallocated_area"] = max(0.0, house_area - used_area)
+            plan = add_connected_hall_space(plan, house_length, house_width)
 
             # Пайдаланушы нақты сан көрсеткен негізгі бөлмелерді Gemini түсіріп
             # қалдырмағанын тексеру.
