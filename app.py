@@ -73,6 +73,14 @@ if "version" not in st.session_state:
 if "ai_message" not in st.session_state:
     st.session_state.ai_message = ""
 
+# Сұраныстағы бөлмелер тізімі: бөлме жоспардан өшірілсе де, осы жерде сақталады.
+if "requested_rooms" not in st.session_state:
+    st.session_state.requested_rooms = [
+        {"Бөлме": r["Бөлме"], "Ұзындығы": r["Ұзындығы"], "Ені": r["Ені"],
+         "X": r["X"], "Y": r["Y"]}
+        for r in DEFAULT_ROOMS
+    ]
+
 
 # =====================================================
 # 3. БӨЛМЕ ДЕРЕКТЕРІН ТЕКСЕРУ
@@ -745,11 +753,19 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 10. Бөлмелердің өлшемдері ұсыныс ретінде беріледі: бағдарлама шекараны
     саңылаусыз жабу үшін қатарлар мен бөлме өлшемдерін пропорционалды түзетуі мүмкін.
 
+11. "requested" өрісіне пайдаланушы тапсырмада атаған әр бөлменің атауын жаз:
+    бір бөлме — бір жол (мысалы, «3 жатын бөлме» болса: «Жатын бөлме 1»,
+    «Жатын бөлме 2», «Жатын бөлме 3»). Бұл атаулардың БӘРІ "rooms" тізімінде
+    дәл сол жазылуымен болуы МІНДЕТТІ. Пайдаланушы сұраған ешбір бөлмені
+    түсіріп қалдырма: орын тар болса, бөлмені кішірейтіп бер, бірақ өшірме.
+    Дәліз сұралса, оны да "requested" ішіне «Дәліз» деп қос.
+
 МІНДЕТТІ JSON ПІШІМІ (JSON-нан тыс мәтін қоспа):
 {{
   "rooms": [
     {{"name": "Қонақ бөлме", "length": 5.0, "width": 4.0}}
   ],
+  "requested": ["Қонақ бөлме"],
   "notes": "Қажет болса қысқаша ескерту, әйтпесе бос жол"
 }}
 """
@@ -809,14 +825,40 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
             "Y": 0.0
         })
 
+    # Қайталанған атауларды нөмірлейміз: әйтпесе бөлмелер жоғалып кетер еді.
+    seen = {}
+    for item in result:
+        key = item["Бөлме"].strip().lower()
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            item["Бөлме"] = f"{item['Бөлме']} {seen[key]}"
+
+    # Пайдаланушы сұраған, бірақ Claude тізімге қоспаған бөлмелерді қосамыз.
+    present = {item["Бөлме"].strip().lower() for item in result}
+    requested = data.get("requested") if isinstance(data, dict) else None
+    added_rooms = []
+    if isinstance(requested, list):
+        for req_name in requested:
+            req_name = str(req_name).strip()
+            if req_name and req_name.lower() not in present:
+                result.append({
+                    "Бөлме": req_name, "Ұзындығы": 3.0, "Ені": 3.0,
+                    "X": 0.0, "Y": 0.0
+                })
+                present.add(req_name.lower())
+                added_rooms.append(req_name)
+
     ai_df = clean_rooms(pd.DataFrame(result))
     if ai_df.empty:
         raise ValueError("Claude бос бөлме жоспарын жасады.")
 
-    plan = arrange_rooms(ai_df, house_length, house_width)
+    # auto_repair_rooms барлық бөлмені сақтайды: тар болса, өлшемін кішірейтіп
+    # орналастырады, бірақ ешбір бөлмені өшірмейді.
+    plan = auto_repair_rooms(ai_df, house_length, house_width)
     collisions = check_collisions(plan)
     if collisions:
         raise ValueError("Жоспарда бөлмелер қабаттасып тұр: " + ", ".join(collisions))
+    plan.attrs["added_rooms"] = added_rooms
     return plan
 
 def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
@@ -827,7 +869,14 @@ def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
             ai_plan = generate_ai_rooms(
                 prompt, api_key, house_length, house_width
             )
-            return ai_plan, "Claude үй жоспарын көрсетілген өлшемдерге сай жасады."
+            message = "Claude үй жоспарын көрсетілген өлшемдерге сай жасады."
+            added = ai_plan.attrs.get("added_rooms") or []
+            if added:
+                message += (
+                    " Сұраныста аталған, бірақ жауапта жоқ бөлмелер қосылды: "
+                    + ", ".join(added) + "."
+                )
+            return ai_plan, message
         except Exception as error:
             error_text = f"{type(error).__name__}: {error}"
             try:
@@ -956,6 +1005,68 @@ def opening_geometry(room, opening):
         (x + length, y + offset),
         (x + length, y + offset + opening_width)
     )
+
+
+# =====================================================
+# 7. СҰРАНЫСТАҒЫ БӨЛМЕЛЕРДІ САҚТАУ ЖӘНЕ ҚАЙТАРУ
+# =====================================================
+
+def snapshot_requested(df):
+    """Жасалған жоспардағы бөлмелердің көшірмесін сұраныс тізімі ретінде сақтайды."""
+    df = clean_rooms(df)
+    return [
+        {"Бөлме": str(r["Бөлме"]), "Ұзындығы": float(r["Ұзындығы"]),
+         "Ені": float(r["Ені"]), "X": float(r["X"]), "Y": float(r["Y"])}
+        for _, r in df.iterrows()
+    ]
+
+
+def missing_requested_rooms(requested, rooms):
+    """Сұраныста бар, бірақ қазіргі жоспарда жоқ бөлмелер."""
+    names = {str(n).strip().lower() for n in rooms["Бөлме"]} if not rooms.empty else set()
+    return [r for r in requested if str(r["Бөлме"]).strip().lower() not in names]
+
+
+def restore_rooms(rooms, to_restore, house_length, house_width):
+    """Өшірілген бөлмелерді қайтарады. Ескі орны бос болса — сол жерге,
+    әйтпесе жоспар қайта орналастырылады. Қайтарылған бөлме 2D/3D-де көрінеді."""
+    L, W = float(house_length), float(house_width)
+    placed = clean_rooms(rooms)
+    relayout = False
+    for r in to_restore:
+        length, width = float(r["Ұзындығы"]), float(r["Ені"])
+        x, y = float(r.get("X", 0.0)), float(r.get("Y", 0.0))
+        row = {"Бөлме": str(r["Бөлме"]), "Ұзындығы": length, "Ені": width,
+               "X": x, "Y": y}
+        if not relayout:
+            fits = (x >= 0 and y >= 0 and x + length <= L + 0.001
+                    and y + width <= W + 0.001)
+            candidate = pd.concat([placed, pd.DataFrame([row])], ignore_index=True)
+            if fits and not check_collisions(candidate):
+                placed = candidate
+                continue
+            relayout = True
+        row["X"], row["Y"] = 0.0, 0.0
+        placed = pd.concat([placed, pd.DataFrame([row])], ignore_index=True)
+    if relayout:
+        placed = auto_repair_rooms(placed, L, W)
+    return clean_rooms(placed), relayout
+
+
+def safe_openings(openings, rooms):
+    """Бөлмелер қайта орналасқанда қабырғаға сыймай қалған есік/терезені ғана алып тастайды."""
+    if openings is None or openings.empty:
+        return pd.DataFrame(columns=OPENING_COLUMNS)
+    keep = []
+    for i in range(len(openings)):
+        try:
+            clean_openings(openings.iloc[[i]], rooms)
+            keep.append(i)
+        except Exception:
+            pass
+    if not keep:
+        return pd.DataFrame(columns=OPENING_COLUMNS)
+    return clean_openings(openings.iloc[keep], rooms)
 
 
 # =====================================================
@@ -1213,6 +1324,7 @@ if st.sidebar.button(
                 ai_prompt, api_key, house_length, house_width
             )
             st.session_state.rooms = new_plan
+            st.session_state.requested_rooms = snapshot_requested(new_plan)
             st.session_state.openings = pd.DataFrame(
                 columns=OPENING_COLUMNS
             )
@@ -1243,6 +1355,9 @@ if st.sidebar.button(
     try:
         st.session_state.rooms = create_default_plan(
             house_length, house_width
+        )
+        st.session_state.requested_rooms = snapshot_requested(
+            st.session_state.rooms
         )
         st.session_state.openings = pd.DataFrame(
             columns=OPENING_COLUMNS
@@ -1324,11 +1439,75 @@ with reset_col:
         use_container_width=True
     ):
         st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
+        st.session_state.requested_rooms = snapshot_requested(
+            st.session_state.rooms
+        )
         st.session_state.openings = pd.DataFrame(
             columns=OPENING_COLUMNS
         )
         st.session_state.version += 1
         st.rerun()
+
+# Сұраныстағы, бірақ жоспардан өшірілген бөлмелер жоғалмайды: осында тұрады.
+requested_snapshot = st.session_state.get("requested_rooms", [])
+missing_requested = missing_requested_rooms(
+    requested_snapshot, st.session_state.rooms
+)
+if requested_snapshot:
+    st.caption(
+        f"Сұраныс бойынша бөлме саны: {len(requested_snapshot)} · "
+        f"жоспарда: {len(requested_snapshot) - len(missing_requested)}"
+    )
+if missing_requested:
+    with st.expander(
+        f"📋 Сұраныста бар, бірақ жоспарда жоқ бөлмелер ({len(missing_requested)})",
+        expanded=True
+    ):
+        st.write(
+            "Бұл бөлмелер сұраныста сақталған. Қайтарсаңыз, олар 2D және 3D "
+            "жоспарда қайта пайда болады. Ескі орны бос болса, сол жерге қойылады; "
+            "әйтпесе жоспар қайта орналастырылады."
+        )
+
+        def _apply_restore(items):
+            try:
+                restored, relaid = restore_rooms(
+                    st.session_state.rooms, items, house_length, house_width
+                )
+                st.session_state.openings = safe_openings(
+                    st.session_state.openings, restored
+                )
+                st.session_state.rooms = restored
+                st.session_state.version += 1
+                return True
+            except Exception as restore_error:
+                st.error(f"Бөлмені қайтару қатесі: {restore_error}")
+                return False
+
+        for miss_i, miss in enumerate(missing_requested):
+            m1, m2, m3 = st.columns([3, 1.3, 1.3])
+            m1.write(
+                f"**{miss['Бөлме']}** — "
+                f"{float(miss['Ұзындығы']):.1f} × {float(miss['Ені']):.1f} м"
+            )
+            if m2.button("↩️ Қайтару", key=f"restore_room_{st.session_state.version}_{miss_i}"):
+                if _apply_restore([miss]):
+                    st.rerun()
+            if m3.button("🗑️ Сұраныстан алу", key=f"forget_room_{st.session_state.version}_{miss_i}"):
+                st.session_state.requested_rooms = [
+                    r for r in st.session_state.requested_rooms
+                    if str(r["Бөлме"]).strip().lower() != str(miss["Бөлме"]).strip().lower()
+                ]
+                st.session_state.version += 1
+                st.rerun()
+
+        if len(missing_requested) > 1 and st.button(
+            "↩️ Барлығын қайтару",
+            key=f"restore_all_{st.session_state.version}",
+            use_container_width=True
+        ):
+            if _apply_restore(missing_requested):
+                st.rerun()
 
 
 st.subheader("🖱️ 2D редактор — бөлмені тінтуірмен сүйреп жылжыту")
