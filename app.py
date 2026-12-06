@@ -145,132 +145,128 @@ def check_collisions(df):
 # 4. БӨЛМЕЛЕРДІ АВТОМАТТЫ ТҮЙІСТІРУ
 # =====================================================
 
-def snap_rooms(df, grid=0.1, tolerance=0.35):
+def snap_rooms(df, grid=0.1, tolerance=0.35, house_length=None, house_width=None):
     """
-    Бөлмелерді 10 см торға туралайды.
-    Жақын орналасқан қабырғаларды бір-біріне түйістіреді.
-    Бөлме өлшемдерін өзгертпейді.
+    Пайдаланушы қойған координаталарды негізге алады.
+    Бөлмені бастапқы орнынан тек аз қашықтыққа жылжытып,
+    жақын тұрған қабырғаларды түйістіреді. Өлшемдерді өзгертпейді.
+    Бір батырма басқанда бірнеше рет қайта жылжып, орыннан орынға
+    ауып кетпеуі үшін әр бөлме бір рет қана түзетіледі.
     """
+    result = clean_rooms(df).reset_index(drop=True)
+    original = result.copy(deep=True)
+    eps = 1e-6
 
-    result = clean_rooms(df)
-    eps = 0.001
+    if result.empty:
+        return result
 
-    for _ in range(5):
-        changed = False
+    # Үй шекаралары берілсе, сол шекарадан шығатын кандидаттарды қабылдамау.
+    def inside(x, y, length, width):
+        if house_length is not None and (
+            x < -eps or x + length > float(house_length) + eps
+        ):
+            return False
+        if house_width is not None and (
+            y < -eps or y + width > float(house_width) + eps
+        ):
+            return False
+        return True
 
-        for i in range(len(result)):
-            room = result.iloc[i]
+    def overlaps_at(i, nx, ny):
+        a = result.iloc[i]
+        al = float(a["Ұзындығы"])
+        aw = float(a["Ені"])
+        for j, b in result.iterrows():
+            if i == j:
+                continue
+            bx, by = float(b["X"]), float(b["Y"])
+            bl, bw = float(b["Ұзындығы"]), float(b["Ені"])
+            overlap_x = nx < bx + bl - eps and nx + al > bx + eps
+            overlap_y = ny < by + bw - eps and ny + aw > by + eps
+            if overlap_x and overlap_y:
+                return True
+        return False
 
-            x = float(room["X"])
-            y = float(room["Y"])
-            length = float(room["Ұзындығы"])
-            width = float(room["Ені"])
+    # Әр бөлмені бастапқы координатасына қатысты бір рет қана тексереміз.
+    # Қозғалыс tolerance шамасынан аспайды; ең аз қозғалыс таңдалады.
+    for i in range(len(result)):
+        room = original.iloc[i]
+        x, y = float(room["X"]), float(room["Y"])
+        length, width = float(room["Ұзындығы"]), float(room["Ені"])
 
-            candidates = []
+        candidates = {(x, y)}
+        gx = round(x / grid) * grid
+        gy = round(y / grid) * grid
+        candidates.add((gx, y))
+        candidates.add((x, gy))
+        candidates.add((gx, gy))
 
-            # Торға жақындату
-            grid_x = round(x / grid) * grid
-            grid_y = round(y / grid) * grid
-            candidates.append((grid_x, grid_y))
+        for j, other in original.iterrows():
+            if i == j:
+                continue
+            ox, oy = float(other["X"]), float(other["Y"])
+            olen, owid = float(other["Ұзындығы"]), float(other["Ені"])
+            # Тік және көлденең қабырғаларды түйістіру.
+            candidates.update({
+                (ox + olen, y), (ox - length, y),
+                (x, oy + owid), (x, oy - width),
+                (ox + olen, oy), (ox - length, oy),
+                (ox, oy + owid), (ox, oy - width)
+            })
 
-            # Басқа бөлмелердің қабырғаларына жақындату
-            for j in range(len(result)):
+        valid = []
+        for nx, ny in candidates:
+            nx, ny = round(float(nx), 4), round(float(ny), 4)
+            distance = math.hypot(nx - x, ny - y)
+            if distance > tolerance + eps:
+                continue
+            if not inside(nx, ny, length, width):
+                continue
+            if overlaps_at(i, nx, ny):
+                continue
+
+            # Түйісетін қабырғалар санын бағалау.
+            touching = 0
+            for j, other in original.iterrows():
                 if i == j:
                     continue
+                ox, oy = float(other["X"]), float(other["Y"])
+                olen, owid = float(other["Ұзындығы"]), float(other["Ені"])
+                vertical = (
+                    (abs(nx - (ox + olen)) < 0.01 or
+                     abs(nx + length - ox) < 0.01) and
+                    min(ny + width, oy + owid) - max(ny, oy) > 0.01
+                )
+                horizontal = (
+                    (abs(ny - (oy + owid)) < 0.01 or
+                     abs(ny + width - oy) < 0.01) and
+                    min(nx + length, ox + olen) - max(nx, ox) > 0.01
+                )
+                if vertical or horizontal:
+                    touching += 1
 
-                other = result.iloc[j]
+            # Алдымен көбірек қабырғамен түйісетін, содан соң аз жылжитын нұсқа.
+            valid.append((-touching, distance, nx, ny))
 
-                ox = float(other["X"])
-                oy = float(other["Y"])
-                olen = float(other["Ұзындығы"])
-                owid = float(other["Ені"])
+        if valid:
+            valid.sort()
+            _, _, best_x, best_y = valid[0]
+            result.at[i, "X"] = best_x
+            result.at[i, "Y"] = best_y
 
-                candidates.extend([
-                    (ox + olen, y),
-                    (ox - length, y),
-                    (x, oy + owid),
-                    (x, oy - width),
-                    (ox + olen, oy),
-                    (ox - length, oy),
-                    (ox, oy + owid),
-                    (ox, oy - width)
-                ])
+    result = clean_rooms(result).reset_index(drop=True)
 
-            valid = []
+    # Соңғы тексеріс: ешбір бөлме шекарадан шықпасын және қабаттаспасын.
+    if house_length is not None or house_width is not None:
+        for _, r in result.iterrows():
+            if not inside(float(r["X"]), float(r["Y"]),
+                          float(r["Ұзындығы"]), float(r["Ені"])):
+                raise ValueError(f"«{r['Бөлме']}» үй шекарасынан шығып кетеді.")
+    collisions = check_collisions(result)
+    if collisions:
+        raise ValueError("Түйістіру кезінде қабаттасу пайда болды: " + ", ".join(collisions))
 
-            for nx, ny in candidates:
-                nx = max(0.0, round(nx / grid) * grid)
-                ny = max(0.0, round(ny / grid) * grid)
-
-                if abs(nx - x) > tolerance + eps:
-                    continue
-
-                if abs(ny - y) > tolerance + eps:
-                    continue
-
-                overlap = False
-                joined = False
-
-                for j in range(len(result)):
-                    if i == j:
-                        continue
-
-                    other = result.iloc[j]
-
-                    ox = float(other["X"])
-                    oy = float(other["Y"])
-                    olen = float(other["Ұзындығы"])
-                    owid = float(other["Ені"])
-
-                    overlap_x = (
-                        nx < ox + olen - eps
-                        and nx + length > ox + eps
-                    )
-
-                    overlap_y = (
-                        ny < oy + owid - eps
-                        and ny + width > oy + eps
-                    )
-
-                    if overlap_x and overlap_y:
-                        overlap = True
-                        break
-
-                    vertical_touch = (
-                        (abs(nx - (ox + olen)) < eps
-                         or abs(nx + length - ox) < eps)
-                        and min(ny + width, oy + owid)
-                        > max(ny, oy) + eps
-                    )
-
-                    horizontal_touch = (
-                        (abs(ny - (oy + owid)) < eps
-                         or abs(ny + width - oy) < eps)
-                        and min(nx + length, ox + olen)
-                        > max(nx, ox) + eps
-                    )
-
-                    if vertical_touch or horizontal_touch:
-                        joined = True
-
-                if not overlap:
-                    distance = math.sqrt((nx - x) ** 2 + (ny - y) ** 2)
-                    valid.append((0 if joined else 1, distance, nx, ny))
-
-            if valid:
-                valid.sort(key=lambda item: (item[0], item[1]))
-                _, _, best_x, best_y = valid[0]
-
-                if abs(best_x - x) > eps or abs(best_y - y) > eps:
-                    changed = True
-
-                result.at[i, "X"] = round(best_x, 2)
-                result.at[i, "Y"] = round(best_y, 2)
-
-        if not changed:
-            break
-
-    return clean_rooms(result)
+    return result
 
 
 # =====================================================
@@ -1323,15 +1319,28 @@ if st.button(
     use_container_width=True
 ):
     try:
+        before_align = clean_rooms(st.session_state.rooms).reset_index(drop=True)
         aligned = snap_rooms(
-            st.session_state.rooms,
+            before_align,
             grid=0.1,
-            tolerance=0.35
+            tolerance=0.35,
+            house_length=house_length,
+            house_width=house_width
         )
+
+        # Өзгеріс тек координаталарда болады; бөлме өлшемдері мен атаулары сақталады.
+        moved_count = 0
+        for i in range(min(len(before_align), len(aligned))):
+            if (abs(float(before_align.at[i, "X"]) - float(aligned.at[i, "X"])) > 0.001
+                or abs(float(before_align.at[i, "Y"]) - float(aligned.at[i, "Y"])) > 0.001):
+                moved_count += 1
 
         st.session_state.rooms = clean_rooms(aligned)
         st.session_state.version += 1
-        st.success("Автоматты туралау аяқталды.")
+        st.success(
+            f"Туралау аяқталды. {moved_count} бөлменің орны аздап түзетілді. "
+            "Бөлме өлшемдері өзгерген жоқ; бастапқы орналасу барынша сақталды."
+        )
         st.rerun()
 
     except Exception as e:
