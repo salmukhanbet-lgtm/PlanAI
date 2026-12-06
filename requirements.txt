@@ -1,7 +1,7 @@
-streamlit>=1.53.0
+streamlit
 pandas
 matplotlib
 plotly
 ezdxf
-numpy
 google-genai
+streamlit-drawable-canvas==0.9.3
