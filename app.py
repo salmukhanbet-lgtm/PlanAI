@@ -2,16 +2,16 @@ import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
-from matplotlib.patches import Polygon
 from matplotlib.patches import Arc
 import plotly.graph_objects as go
 import ezdxf
 import io
+import inspect
 import json
 import re
 import math
 
-from google import genai
+import anthropic
 from streamlit_drawable_canvas import st_canvas
 
 
@@ -26,16 +26,29 @@ st.set_page_config(
 )
 
 st.title("🏠 PlanAI — AI үй жобалау")
-st.caption("Бір қабатты тікбұрышты немесе L-тәрізді үйдің бастапқы архитектуралық жоспарын жасаңыз, өңдеңіз және экспорттаңыз")
+st.caption("Үй өлшемін өзіңіз енгізіңіз, AI жоспарын жасаңыз, бөлмелерді өңдеңіз және экспорттаңыз")
 
 
 # =====================================================
 # 2. БАСТАПҚЫ ҮЙ ЖОСПАРЫ: 20 × 10 М
 # =====================================================
 
-ROOM_COLUMNS = ["Бөлме", "Ұзындығы", "Ені", "X", "Y"]
-ROOM_REQUIREMENT_COLUMNS = ["Бөлме атауы", "Саны", "Қалаған ауданы (м²)", "Қосымша талап"]
+DEFAULT_ROOMS = [
+    # Төменгі қатар (Дәлізге түйіседі)
+    {"Бөлме": "Қонақ бөлме", "Ұзындығы": 6.0, "Ені": 4.0, "X": 0.0, "Y": 0.0},
+    {"Бөлме": "Ас үй", "Ұзындығы": 4.0, "Ені": 4.0, "X": 6.0, "Y": 0.0},
+    {"Бөлме": "Жатын бөлме 1", "Ұзындығы": 5.0, "Ені": 4.0, "X": 10.0, "Y": 0.0},
+    {"Бөлме": "Жатын бөлме 2", "Ұзындығы": 5.0, "Ені": 4.0, "X": 15.0, "Y": 0.0},
 
+    # Орталық дәліз — барлық бөлмелерді бір-бірімен байланыстырады
+    {"Бөлме": "Дәліз", "Ұзындығы": 20.0, "Ені": 2.0, "X": 0.0, "Y": 4.0},
+
+    # Жоғарғы қатар (Дәлізге түйіседі)
+    {"Бөлме": "Жуынатын бөлме", "Ұзындығы": 4.0, "Ені": 4.0, "X": 0.0, "Y": 6.0},
+    {"Бөлме": "Жатын бөлме 3", "Ұзындығы": 6.0, "Ені": 4.0, "X": 4.0, "Y": 6.0},
+    {"Бөлме": "Қойма", "Ұзындығы": 4.0, "Ені": 4.0, "X": 10.0, "Y": 6.0},
+    {"Бөлме": "Кір жуатын бөлме", "Ұзындығы": 6.0, "Ені": 4.0, "X": 14.0, "Y": 6.0},
+]
 
 COLORS = [
     "#D8EAF5", "#FCE4D6", "#E2F0D9", "#FFF2CC",
@@ -49,10 +62,7 @@ OPENING_COLUMNS = [
 ]
 
 if "rooms" not in st.session_state:
-    st.session_state.rooms = pd.DataFrame(columns=ROOM_COLUMNS)
-
-if "room_requirements" not in st.session_state:
-    st.session_state.room_requirements = pd.DataFrame(columns=ROOM_REQUIREMENT_COLUMNS)
+    st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
 
 if "openings" not in st.session_state:
     st.session_state.openings = pd.DataFrame(columns=OPENING_COLUMNS)
@@ -63,13 +73,13 @@ if "version" not in st.session_state:
 if "ai_message" not in st.session_state:
     st.session_state.ai_message = ""
 
-# Жаңа бос-бастапқы жоба схемасы: бұрынғы нұсқадан қалған дайын бөлмелерді бір рет тазарту.
-if st.session_state.get("room_schema_version") != 2:
-    st.session_state.rooms = pd.DataFrame(columns=ROOM_COLUMNS)
-    st.session_state.room_requirements = pd.DataFrame(columns=ROOM_REQUIREMENT_COLUMNS)
-    st.session_state.openings = pd.DataFrame(columns=OPENING_COLUMNS)
-    st.session_state.ai_message = ""
-    st.session_state.room_schema_version = 2
+# Сұраныстағы бөлмелер тізімі: бөлме жоспардан өшірілсе де, осы жерде сақталады.
+if "requested_rooms" not in st.session_state:
+    st.session_state.requested_rooms = [
+        {"Бөлме": r["Бөлме"], "Ұзындығы": r["Ұзындығы"], "Ені": r["Ені"],
+         "X": r["X"], "Y": r["Y"]}
+        for r in DEFAULT_ROOMS
+    ]
 
 
 # =====================================================
@@ -273,8 +283,326 @@ def snap_rooms(df, grid=0.1, tolerance=0.35, house_length=None, house_width=None
 
 
 # =====================================================
-# 6. GEMINI AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
+# 5. ДАЙЫН 10 × 20 М ЖОСПАРЫН ҚҰРУ
 # =====================================================
+
+def create_default_plan(length=20.0, width=10.0):
+    """
+    Үйдің сыртқы өлшемі: ұзындығы 20 м, ені 10 м.
+    Бөлмелер өлшемдері берілген үй өлшеміне бейімделеді.
+    Дәліз үйдің ортасында, бүкіл ұзындық бойымен өтеді және
+    жоғарғы мен төменгі қатардағы барлық бөлмемен түйіседі.
+    """
+
+    if length <= 0 or width <= 0:
+        raise ValueError("Үй өлшемдері нөлден үлкен болуы керек.")
+
+    corridor_h = min(2.0, max(1.2, width * 0.2))
+    if corridor_h > width * 0.4:
+        corridor_h = width * 0.2
+    row_h = (width - corridor_h) / 2
+
+    bottom = [
+        ("Қонақ бөлме", 0.30),
+        ("Ас үй", 0.20),
+        ("Жатын бөлме 1", 0.25),
+        ("Жатын бөлме 2", 0.25),
+    ]
+    top = [
+        ("Жуынатын бөлме", 0.20),
+        ("Жатын бөлме 3", 0.30),
+        ("Қойма", 0.20),
+        ("Кір жуатын бөлме", 0.30),
+    ]
+
+    rooms = []
+
+    def add_row(items, y, height):
+        x = 0.0
+        for number, (name, share) in enumerate(items):
+            room_length = (
+                length - x if number == len(items) - 1
+                else length * share
+            )
+            rooms.append({
+                "Бөлме": name,
+                "Ұзындығы": room_length,
+                "Ені": height,
+                "X": x,
+                "Y": y
+            })
+            x += room_length
+
+    add_row(bottom, 0.0, row_h)
+
+    rooms.append({
+        "Бөлме": "Дәліз",
+        "Ұзындығы": length,
+        "Ені": corridor_h,
+        "X": 0.0,
+        "Y": row_h
+    })
+
+    add_row(top, row_h + corridor_h, width - row_h - corridor_h)
+
+    return clean_rooms(pd.DataFrame(rooms))
+
+
+# =====================================================
+# 6. CLAUDE AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
+# =====================================================
+
+CORRIDOR_KEYWORDS = ("дәліз", "коридор")
+
+
+# Сұраныс мәтінінен бөлмелерді жергілікті түрде тану (Claude-сыз да жұмыс істейді).
+# (түйін, қалыпты атау, регулярлы өрнек, ұзындығы, ені)
+ROOM_CATALOG = [
+    ("bedroom", "Жатын бөлме", r"жатын\s*бөлме|жатақ\s*бөлме|спальн\w*", 4.0, 4.0),
+    ("living", "Қонақ бөлме", r"қонақ\s*бөлме|гостин\w*", 5.0, 4.5),
+    ("kitchen", "Ас үй", r"ас\s*үй|кухн\w*", 4.0, 3.5),
+    ("laundry", "Кір жуатын бөлме", r"кір\s*жуатын|прачечн\w*", 3.0, 2.5),
+    ("bath", "Жуынатын бөлме", r"жуынатын|ванн\w*|санузе\w*|санузл\w*", 2.5, 2.5),
+    ("toilet", "Дәретхана", r"дәретхана|әжетхана|туалет\w*", 1.5, 2.0),
+    ("hall", "Дәліз", r"дәліз|коридор\w*", 8.0, 1.5),
+    ("entrance", "Кіре беріс", r"кіре\s*беріс|кіреберіс|тамбур\w*|прихож\w*|входн\w*", 2.5, 2.0),
+    ("storage", "Қойма", r"қойма|кладов\w*", 2.0, 2.5),
+    ("study", "Кабинет", r"кабинет\w*", 3.5, 3.0),
+    ("garage", "Гараж", r"гараж\w*", 6.0, 3.5),
+    ("terrace", "Терраса", r"терраса\w*|веранд\w*", 5.0, 2.5),
+    ("wardrobe", "Гардероб", r"гардероб\w*", 2.0, 2.0),
+    ("dining", "Асхана", r"асхана|столов\w*", 4.0, 3.5),
+]
+
+NUMBER_WORDS = {
+    "бір": 1, "екі": 2, "үш": 3, "төрт": 4, "бес": 5,
+    "один": 1, "одна": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5,
+}
+
+ENTRANCE_PATTERN = r"кіре\s*беріс|кіреберіс|тамбур|прихож|входн"
+TOILET_PATTERN = r"дәретхана|әжетхана|туалет"
+
+
+def parse_request_rooms(prompt):
+    """Мәтіндегі бөлмелер мен олардың санын табады: «3 жатын бөлме, ас үй, дәліз»."""
+    text = str(prompt or "").lower()
+    found = []
+    for key, base, pattern, length, width in ROOM_CATALOG:
+        count = 0
+        first = None
+        for m in re.finditer(rf"(?<!\w)(?:{pattern})", text):
+            before = text[max(0, m.start() - 14):m.start()]
+            num = re.search(r"(\d+|[^\W\d_]+)\s*(?:-\s*)?(?:ші\s*)?$", before)
+            c = 1
+            if num:
+                token = num.group(1)
+                if token.isdigit():
+                    c = max(1, min(int(token), 12))
+                elif token in NUMBER_WORDS:
+                    c = NUMBER_WORDS[token]
+            count = max(count, c)
+            if first is None:
+                first = m.start()
+        if count:
+            found.append((first, {
+                "key": key, "name": base, "pattern": pattern,
+                "count": count, "length": length, "width": width
+            }))
+    return [item for _, item in sorted(found, key=lambda t: t[0])]
+
+
+def unique_room_name(base, taken, numbered=False):
+    """Бөлме атауын қайталамай жасайды (taken — кіші әріптегі бар атаулар жиыны)."""
+    candidate = f"{base} 1" if numbered else base
+    n = 1
+    while candidate.lower() in taken:
+        n += 1
+        candidate = f"{base} {n}"
+    taken.add(candidate.lower())
+    return candidate
+
+
+def build_local_plan_from_request(prompt, house_length, house_width):
+    """Claude қолжетімсіз болғанда: сұраныстағы бөлмелерді өзіміз танып орналастырамыз."""
+    items = parse_request_rooms(prompt)
+    if not items:
+        return None
+    rooms, taken = [], set()
+    for item in items:
+        for k in range(item["count"]):
+            rooms.append({
+                "Бөлме": unique_room_name(item["name"], taken, numbered=item["count"] > 1),
+                "Ұзындығы": item["length"], "Ені": item["width"],
+                "X": 0.0, "Y": 0.0
+            })
+    df = clean_rooms(pd.DataFrame(rooms))
+    return auto_repair_rooms(df, house_length, house_width)
+
+
+def find_corridor_index(df):
+    """Кестедегі бірінші «Дәліз» бөлмесінің индексін қайтарады (жоқ болса None)."""
+    for idx in range(len(df)):
+        name = str(df.loc[idx, "Бөлме"]).strip().lower()
+        if any(word in name for word in CORRIDOR_KEYWORDS):
+            return idx
+    return None
+
+
+def rooms_touching_corridor(df):
+    """Дәлізбен ортақ қабырғасы жоқ бөлмелердің атауларын қайтарады."""
+    df = clean_rooms(df)
+    idx = find_corridor_index(df)
+    if idx is None:
+        return []
+    c = df.loc[idx]
+    cx, cy = float(c["X"]), float(c["Y"])
+    cl, cw = float(c["Ұзындығы"]), float(c["Ені"])
+    isolated = []
+    for j in range(len(df)):
+        if j == idx:
+            continue
+        r = df.loc[j]
+        rx, ry = float(r["X"]), float(r["Y"])
+        rl, rw = float(r["Ұзындығы"]), float(r["Ені"])
+        x_overlap = min(cx + cl, rx + rl) - max(cx, rx)
+        y_overlap = min(cy + cw, ry + rw) - max(cy, ry)
+        touch_h = abs(ry - (cy + cw)) < 0.01 or abs(ry + rw - cy) < 0.01
+        touch_v = abs(rx - (cx + cl)) < 0.01 or abs(rx + rl - cx) < 0.01
+        if (touch_h and x_overlap > 0.5) or (touch_v and y_overlap > 0.5):
+            continue
+        isolated.append(str(r["Бөлме"]))
+    return isolated
+
+
+def arrange_rooms_with_corridor(df, corridor_idx, house_length, house_width):
+    """Дәлізді үйдің ұзын жағы бойымен орталыққа қойып, қалған бөлмелерді
+    оның екі жағына орналастырады. Әр бөлме дәлізбен түйісіп тұрады,
+    сондықтан дәліз барлық бөлмені бір-бірімен байланыстырады."""
+    L, W = float(house_length), float(house_width)
+    transposed = L < W
+    if transposed:
+        L, W = W, L  # есептеуді «көлденең дәліз» түрінде жүргіземіз
+
+    # «Кіре беріс» дәліздің бір басына, «Дәретхана» дәліздің аяқ жағына қойылады.
+    def first_match(pattern, exclude):
+        for i in range(len(df)):
+            if i in exclude:
+                continue
+            if re.search(pattern, str(df.loc[i, "Бөлме"]).lower()):
+                return i
+        return None
+
+    entrance_idx = first_match(ENTRANCE_PATTERN, {corridor_idx})
+    toilet_idx = first_match(TOILET_PATTERN, {corridor_idx, entrance_idx})
+
+    req = {}
+    for i in range(len(df)):
+        a = float(df.loc[i, "Ұзындығы"])
+        b = float(df.loc[i, "Ені"])
+        run, depth = (b, a) if transposed else (a, b)
+        req[i] = (max(run, 0.1), max(depth, 0.1))
+
+    cap_max = min(3.0, L * 0.25)
+    cap_w = {}
+    for i in (entrance_idx, toilet_idx):
+        if i is not None:
+            cap_w[i] = min(max(req[i][0], 1.2), max(cap_max, 1.2))
+    if L - sum(cap_w.values()) < 2.0:
+        cap_w = {}  # дәліз тым қысқа болып қалады: олар қарапайым бөлме болады
+    caps = set(cap_w)
+
+    others = [i for i in range(len(df)) if i != corridor_idx and i not in caps]
+    if not others:
+        return None
+
+    ca = float(df.loc[corridor_idx, "Ұзындығы"])
+    cb = float(df.loc[corridor_idx, "Ені"])
+    corridor_h = min(2.0, max(1.2, min(ca, cb)))
+
+    # Бөлмелерді реті бұзылмай екі жаққа бөлеміз (ұзындық бойынша тепе-тең).
+    n = len(others)
+    if n == 1:
+        split = 1
+    else:
+        total = sum(req[i][0] for i in others)
+        split, best, acc = 1, None, 0.0
+        for k in range(1, n):
+            acc += req[others[k - 1]][0]
+            diff = abs(acc - total / 2)
+            if best is None or diff < best:
+                split, best = k, diff
+    groups = [g for g in (others[:split], others[split:]) if g]
+
+    available = W - corridor_h
+    depths = [max(req[i][1] for i in g) for g in groups]
+    heights = [available * d / sum(depths) for d in depths]
+    if len(groups) == 2 and any(h < 1.2 for h in heights):
+        heights = [available / 2, available / 2]
+    if any(h < 1.2 for h in heights):
+        raise ValueError(
+            "Бөлмелер саны мен өлшемдері берілген үйге саңылаусыз "
+            "орналастыруға тым тығыз. Үй өлшемін үлкейтіңіз немесе "
+            "бөлмелер санын/талаптарын азайтыңыз."
+        )
+
+    # Блоктар төменнен жоғары: төменгі қатар → дәліз → жоғарғы қатар.
+    blocks = [("rooms", groups[0], heights[0]), ("corridor", None, corridor_h)]
+    if len(groups) == 2:
+        blocks.append(("rooms", groups[1], heights[1]))
+
+    frame = {}
+    y = 0.0
+    for number, (kind, members, height) in enumerate(blocks):
+        if number == len(blocks) - 1:
+            height = W - y  # сыртқы шекараға дәл жеткіземіз
+        if kind == "corridor":
+            left_w = cap_w.get(entrance_idx, 0.0)
+            right_w = cap_w.get(toilet_idx, 0.0)
+            frame[corridor_idx] = (left_w, y, L - left_w - right_w, height)
+            if entrance_idx in cap_w:
+                frame[entrance_idx] = (0.0, y, left_w, height)
+            if toilet_idx in cap_w:
+                frame[toilet_idx] = (L - right_w, y, right_w, height)
+        else:
+            runs = [req[i][0] for i in members]
+            scale = L / sum(runs)
+            if any(r * scale < 1.2 for r in runs):
+                raise ValueError(
+                    "Бір қатарға бөлмелер тым көп: олар дәліздің жанына "
+                    "сыймайды. Үй ұзындығын үлкейтіңіз немесе бөлме санын азайтыңыз."
+                )
+            x = 0.0
+            for pos, i in enumerate(members):
+                room_len = L - x if pos == len(members) - 1 else runs[pos] * scale
+                frame[i] = (x, y, room_len, height)
+                x += room_len
+        y += height
+
+    result = df.copy()
+    for col in ["Ұзындығы", "Ені", "X", "Y"]:
+        result[col] = result[col].astype(float)
+    for i, (fx, fy, flen, fdep) in frame.items():
+        if transposed:
+            result.loc[i, "X"], result.loc[i, "Y"] = fy, fx
+            result.loc[i, "Ұзындығы"], result.loc[i, "Ені"] = fdep, flen
+        else:
+            result.loc[i, "X"], result.loc[i, "Y"] = fx, fy
+            result.loc[i, "Ұзындығы"], result.loc[i, "Ені"] = flen, fdep
+
+    result = clean_rooms(result)
+    if check_collisions(result):
+        raise ValueError("Автоматты орналастыруда бөлмелер қабаттасып кетті.")
+    HL, HW = float(house_length), float(house_width)
+    for _, room in result.iterrows():
+        if (room["X"] < -0.001 or room["Y"] < -0.001 or
+            room["X"] + room["Ұзындығы"] > HL + 0.001 or
+            room["Y"] + room["Ені"] > HW + 0.001):
+            raise ValueError("Бөлмелердің бірі үйдің сыртқы шекарасынан асып кетті.")
+    room_area = float((result["Ұзындығы"] * result["Ені"]).sum())
+    if abs(room_area - HL * HW) > max(0.01, HL * HW * 0.0001):
+        raise ValueError("Бөлмелер үй аумағын толық жаппай тұр; бос орын қалды.")
+    return result
+
 
 def arrange_rooms(df, house_length, house_width):
     """Бөлмелерді сыртқы шекара ішінде саңылаусыз, түйісетін қатарларға жинайды.
@@ -290,6 +618,15 @@ def arrange_rooms(df, house_length, house_width):
         raise ValueError("Үйдің ұзындығы мен ені нөлден үлкен болуы керек.")
     if df.empty:
         raise ValueError("Орналастыратын бөлмелер тізімі бос.")
+
+    # «Дәліз» болса, оны орталыққа қойып, барлық бөлмені соған түйістіреміз.
+    corridor_idx = find_corridor_index(df)
+    if corridor_idx is not None and len(df) >= 2:
+        arranged = arrange_rooms_with_corridor(
+            df, corridor_idx, house_length, house_width
+        )
+        if arranged is not None:
+            return arranged
 
     # Бір қатарға бөлмелерді бастапқы ұзындықтары бойынша сыйғанша жинаймыз.
     rows = []
@@ -376,81 +713,6 @@ def arrange_rooms(df, house_length, house_width):
     if abs(room_area - house_area) > max(0.01, house_area * 0.0001):
         raise ValueError("Бөлмелер үй аумағын толық жаппай тұр; бос орын қалды.")
     return result
-
-
-def add_connected_hall_space(plan, house_length, house_width):
-    """Дәлізге жанасатын ірі бос тікбұрыштарды қосымша ортақ холл ретінде белгілейді.
-
-    Бұл бөлмелерді созбайды және бос аумақтың бәрін жалған түрде толтырмайды.
-    Дәлізге қосылмаған немесе тым тар қалдықтар бос/резерв аймақ болып қалады.
-    """
-    plan = plan.copy().reset_index(drop=True)
-    L, W = float(house_length), float(house_width)
-    xs = sorted(set([0.0, L] + [float(v) for v in plan["X"]] +
-                    [float(v) for v in (plan["X"] + plan["Ұзындығы"])]))
-    ys = sorted(set([0.0, W] + [float(v) for v in plan["Y"]] +
-                    [float(v) for v in (plan["Y"] + plan["Ені"])]))
-    if len(xs) < 2 or len(ys) < 2:
-        return plan
-
-    # Бос ұяшықтарды горизонталь жолақтарға біріктіреміз.
-    runs = []
-    for yi in range(len(ys) - 1):
-        y0, y1 = ys[yi], ys[yi + 1]
-        active = None
-        for xi in range(len(xs) - 1):
-            x0, x1 = xs[xi], xs[xi + 1]
-            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-            occupied = any(
-                float(r["X"]) - 1e-6 <= cx <= float(r["X"] + r["Ұзындығы"]) + 1e-6
-                and float(r["Y"]) - 1e-6 <= cy <= float(r["Y"] + r["Ені"]) + 1e-6
-                for _, r in plan.iterrows()
-            )
-            if not occupied and active is None:
-                active = [x0, x1, y0, y1]
-            elif not occupied and active is not None:
-                active[1] = x1
-            elif occupied and active is not None:
-                runs.append(tuple(active)); active = None
-        if active is not None:
-            runs.append(tuple(active))
-
-    # Бірдей X аралығы бар көршілес жолақтарды тігінен біріктіреміз.
-    merged = []
-    for rect in runs:
-        found = None
-        for i, old in enumerate(merged):
-            if abs(old[0] - rect[0]) < 1e-6 and abs(old[1] - rect[1]) < 1e-6 and abs(old[3] - rect[2]) < 1e-6:
-                found = i; break
-        if found is None:
-            merged.append(list(rect))
-        else:
-            merged[found][3] = rect[3]
-
-    hall_ids = [i for i, n in enumerate(plan["Бөлме"].astype(str).str.lower())
-                if "дәліз" in n or "холл" in n or "кіреберіс" in n or "тамбур" in n]
-    candidates = sorted(merged, key=lambda r: (r[1]-r[0])*(r[3]-r[2]), reverse=True)
-    added = []
-    for x0, x1, y0, y1 in candidates:
-        dx, dy = x1-x0, y1-y0
-        if min(dx, dy) < 1.1 or dx*dy < 2.0:
-            continue
-        touches_hall = False
-        for i in hall_ids:
-            r = plan.iloc[i]
-            overlap_y = min(y1, r["Y"]+r["Ені"]) - max(y0, r["Y"])
-            overlap_x = min(x1, r["X"]+r["Ұзындығы"]) - max(x0, r["X"])
-            if ((abs(x0-(r["X"]+r["Ұзындығы"])) < 0.26 or abs(x1-r["X"]) < 0.26) and overlap_y >= 0.6) or \
-               ((abs(y0-(r["Y"]+r["Ені"])) < 0.26 or abs(y1-r["Y"]) < 0.26) and overlap_x >= 0.6):
-                touches_hall = True; break
-        if not touches_hall:
-            continue
-        added.append({"Бөлме": "Холл / ортақ қозғалыс аймағы", "Ұзындығы": dx,
-                      "Ені": dy, "X": x0, "Y": y0})
-        # Келесі бос тікбұрыш осы жаңа холлға да жанаса алады.
-        hall_ids.append(len(plan) + len(added) - 1)
-        plan = pd.concat([plan, pd.DataFrame([added[-1]])], ignore_index=True)
-    return clean_rooms(plan)
 
 
 def auto_repair_rooms(df, house_length, house_width):
@@ -550,905 +812,237 @@ def extract_house_dimensions(prompt, default_length, default_width):
     return float(default_length), float(default_width), False
 
 
-def find_unallocated_rectangles(plan, house_length, house_width):
-    """Үй контуры ішіндегі бөлмелерге бөлінбеген тікбұрыштарды табады."""
-    L, W = float(house_length), float(house_width)
-    xs = sorted(set([0.0, L] + [float(v) for v in plan["X"]] +
-                    [float(v) for v in (plan["X"] + plan["Ұзындығы"])]))
-    ys = sorted(set([0.0, W] + [float(v) for v in plan["Y"]] +
-                    [float(v) for v in (plan["Y"] + plan["Ені"])]))
-    strips = []
-    for yi in range(len(ys) - 1):
-        y0, y1 = ys[yi], ys[yi + 1]
-        run = None
-        for xi in range(len(xs) - 1):
-            x0, x1 = xs[xi], xs[xi + 1]
-            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-            occupied = any(
-                float(r["X"]) - 1e-8 <= cx <= float(r["X"] + r["Ұзындығы"]) + 1e-8
-                and float(r["Y"]) - 1e-8 <= cy <= float(r["Y"] + r["Ені"]) + 1e-8
-                for _, r in plan.iterrows()
-            )
-            if not occupied and run is None:
-                run = [x0, x1, y0, y1]
-            elif not occupied:
-                run[1] = x1
-            elif run is not None:
-                strips.append(tuple(run)); run = None
-        if run is not None:
-            strips.append(tuple(run))
-
-    merged = []
-    for rect in strips:
-        match = next((i for i, old in enumerate(merged)
-                      if abs(old[0]-rect[0]) < 1e-7 and
-                         abs(old[1]-rect[1]) < 1e-7 and
-                         abs(old[3]-rect[2]) < 1e-7), None)
-        if match is None:
-            merged.append(list(rect))
-        else:
-            merged[match][3] = rect[3]
-    return [tuple(r) for r in merged if (r[1]-r[0])*(r[3]-r[2]) > 0.05]
-
-
-def get_footprint_polygon(house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """Бір қабатты үйдің сыртқы контуры: тікбұрыш немесе жоғарғы оң жақ ойығы бар L-пішін."""
-    L, W = float(house_length), float(house_width)
-    if footprint != "L-тәрізді":
-        return [(0.0, 0.0), (L, 0.0), (L, W), (0.0, W)]
-    nw = min(max(float(notch_width), 0.5), L - 0.5)
-    nh = min(max(float(notch_height), 0.5), W - 0.5)
-    return [(0.0, 0.0), (L, 0.0), (L, W - nh), (L - nw, W - nh),
-            (L - nw, W), (0.0, W)]
-
-
-def room_fits_footprint(room, polygon):
-    """Тікбұрышты бөлменің толықтай ортогональ үй контурының ішінде қалуын тексереді."""
-    x, y = float(room["X"]), float(room["Y"])
-    a, b = float(room["Ұзындығы"]), float(room["Ені"])
-    # L-пішіннің рұқсат етілмеген ойығы жоғарғы оң жақта орналасады.
-    if len(polygon) == 4:
-        return x >= -1e-6 and y >= -1e-6 and x+a <= polygon[1][0]+1e-6 and y+b <= polygon[2][1]+1e-6
-    L, W = polygon[1][0], polygon[4][1]
-    notch_x, notch_y = polygon[3][0], polygon[2][1]
-    if x < -1e-6 or y < -1e-6 or x+a > L+1e-6 or y+b > W+1e-6:
-        return False
-    # Бөлме ойықпен аудан бойынша қиылыспауы тиіс.
-    ix = min(x+a, L) - max(x, notch_x)
-    iy = min(y+b, W) - max(y, notch_y)
-    return not (ix > 1e-6 and iy > 1e-6)
-
-
-def validate_architectural_plan(plan, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """Негізгі геометриялық және функционалдық тексерістер."""
-    plan = clean_rooms(plan)
-    polygon = get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height)
-    errors = []
-    for _, room in plan.iterrows():
-        if not room_fits_footprint(room, polygon):
-            errors.append(f"{room['Бөлме']} бөлмесі үйдің сыртқы контурына сыймайды")
-    collisions = check_collisions(plan)
-    if collisions:
-        errors.append("Қабаттасу: " + ", ".join(collisions))
-    for _, room in plan.iterrows():
-        n = str(room["Бөлме"]).lower(); a=float(room["Ұзындығы"]); b=float(room["Ені"]); area=a*b
-        if "дәліз" in n and min(a,b) < 1.1:
-            errors.append(f"{room['Бөлме']}: дәліздің таза ені 1.1 м-ден аз")
-        if any(k in n for k in ["дәретхана", "туалет", "wc"]) and not any(k in n for k in ["ванна", "жуын", "душ", "санузел"]):
-            if min(a,b) < 1.1 or area < 1.8: errors.append(f"{room['Бөлме']}: жеке дәретхана өлшемі тым кішкентай")
-        if any(k in n for k in ["санузел", "жуынатын", "ванна", "душ"]):
-            if min(a,b) < 1.5 or area < 3.2: errors.append(f"{room['Бөлме']}: жуынатын бөлме өлшемі тым кішкентай")
-        if "жатын" in n and (min(a,b) < 2.7 or area < 9.0): errors.append(f"{room['Бөлме']}: жатын бөлме кемінде 9 м² және ені 2.7 м болуы керек")
-        if "ас үй" in n or "асүй" in n:
-            if min(a,b) < 2.4 or area < 7.2: errors.append(f"{room['Бөлме']}: асүй кемінде шамамен 7.2 м² болуы керек")
-    if errors:
-        raise ValueError("; ".join(errors))
-    return plan
-
-
-
-def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """Бөлмелерді контурға жинақы, өзара жанасатын және дәлізге қосылатын етіп орналастырады.
-
-    AI бөлме функциялары мен бастапқы өлшемдерді ұсынады. Бұл геометриялық ядро
-    координаталарды қайта есептеп, бөлмелерді контурға сыйғызады. Бірінші жарамды
-    нұсқаны қайтармайды: шектеулі іздеу ішінде сыртқы қабырғаға/көрші бөлмеге
-    жанасуы, орталық дәліздің орны және бос кеңістіктің аз болуы бойынша ең жақсы
-    нұсқаны таңдайды.
-    """
-    df = rooms_df.copy().reset_index(drop=True)
-    L, W = float(house_length), float(house_width)
-    polygon = get_footprint_polygon(L, W, footprint, notch_width, notch_height)
-    if df.empty:
-        raise ValueError("Gemini бөлмелер тізімін қайтармады.")
-
-    # Бірдей атауларды ажырату
-    seen = {}
-    for i, name in enumerate(df["Бөлме"].astype(str)):
-        base = name.strip() or "Бөлме"
-        seen[base] = seen.get(base, 0) + 1
-        if seen[base] > 1:
-            df.at[i, "Бөлме"] = f"{base} {seen[base]}"
-
-    def room_minimum(name):
-        n = name.lower()
-        if "дәліз" in n or "холл" in n:
-            return (1.1, 1.21)
-        if any(k in n for k in ["жатын", "спальн"]):
-            return (2.7, 9.0)
-        if "ас үй" in n or "асүй" in n or "кухн" in n:
-            return (2.4, 7.2)
-        if any(k in n for k in ["жуынатын", "ванна", "душ", "санузел"]):
-            return (1.5, 3.2)
-        if any(k in n for k in ["дәретхана", "туалет", "wc"]):
-            return (1.1, 1.8)
-        if any(k in n for k in ["кіреберіс", "тамбур"]):
-            return (1.5, 2.25)
-        return (1.2, 2.0)
-
-    items = []
-    for _, r in df.iterrows():
-        name = str(r["Бөлме"])
-        a, b = float(r["Ұзындығы"]), float(r["Ені"])
-        if not math.isfinite(a) or not math.isfinite(b) or a <= 0 or b <= 0:
-            raise ValueError(f"{name}: бөлме өлшемі дұрыс емес.")
-        min_side, min_area = room_minimum(name)
-        items.append({"name": name, "a": a, "b": b, "area": a*b,
-                      "min_side": min_side, "min_area": min_area})
-
-    available = L*W - (float(notch_width)*float(notch_height) if footprint == "L-тәрізді" else 0.0)
-    total_area = sum(q["area"] for q in items)
-    if available <= 0 or total_area <= 0:
-        raise ValueError("Үйдің қолжетімді ауданы немесе бөлмелер ауданы дұрыс емес.")
-
-    # Тек пайдаланушы сұраған бөлмелердің өлшемдерін ортақ коэффициентпен
-    # бейімдейміз. Жаңа бөлме қоспаймыз және бөлме атауларын өзгертпейміз.
-    # Ортақ масштаб бөлмелердің өзара аудандық пропорциясын сақтайды.
-    scale = math.sqrt(available / total_area)
-    for q in items:
-        q["a"] *= scale
-        q["b"] *= scale
-        q["area"] = q["a"] * q["b"]
-        if min(q["a"], q["b"]) + 1e-6 < q["min_side"] or q["area"] + 1e-6 < q["min_area"]:
-            raise ValueError(
-                f"{q['name']}: {available:.1f} м² үйге барлық сұралған бөлмені орналастыру үшін "
-                "өлшемді кішірейту санитарлық/эргономикалық минимумнан төмен түседі. "
-                "Үй габаритін үлкейту немесе бөлме құрамын өзгерту қажет."
-            )
-    total_area = sum(q["area"] for q in items)
-
-    hall_tokens = ("дәліз", "холл")
-    hall_items = [q for q in items if any(t in q["name"].lower() for t in hall_tokens)]
-    if not hall_items:
-        raise ValueError("Жоспарда дәліз/холл жоқ. Кіреберістен тарайтын дәлізді AI-ға қостырыңыз.")
-
-    def order_items():
-        # Дәлізді алдымен орналастырып, қалған бөлмелерді ауданы бойынша үлкеннен кішіге.
-        halls = sorted(hall_items, key=lambda q: -q["area"])
-        others = sorted([q for q in items if q not in halls], key=lambda q: -q["area"])
-        return halls + others
-
-    def exact_touch(a, b, tol=0.025):
-        x_overlap = min(a["X"]+a["Ұзындығы"], b["X"]+b["Ұзындығы"]) - max(a["X"], b["X"])
-        y_overlap = min(a["Y"]+a["Ені"], b["Y"]+b["Ені"]) - max(a["Y"], b["Y"])
-        vertical = (abs(a["X"]+a["Ұзындығы"]-b["X"]) <= tol or abs(b["X"]+b["Ұзындығы"]-a["X"]) <= tol) and y_overlap > 0.15
-        horizontal = (abs(a["Y"]+a["Ені"]-b["Y"]) <= tol or abs(b["Y"]+b["Ені"]-a["Y"]) <= tol) and x_overlap > 0.15
-        return max(0.0, y_overlap) if vertical else (max(0.0, x_overlap) if horizontal else 0.0)
-
-    def boundary_contact(r):
-        x, y = r["X"], r["Y"]
-        a, b = r["Ұзындығы"], r["Ені"]
-        # Тікбұрышты контурдың сыртқы қабырғалары
-        contact = 0.0
-        if abs(x) < 0.025: contact += b
-        if abs(y) < 0.025: contact += a
-        if abs(x+a-L) < 0.025: contact += b
-        if footprint != "L-тәрізді":
-            if abs(y+b-W) < 0.025: contact += a
-        else:
-            nx, ny = L-float(notch_width), W-float(notch_height)
-            if abs(y+b-W) < 0.025 and x < nx: contact += max(0.0, min(x+a,nx)-x)
-            if abs(x+a-nx) < 0.025 and y >= ny-0.025: contact += max(0.0, min(y+b,W)-max(y,ny))
-            if abs(y+b-ny) < 0.025 and x >= nx-0.025: contact += max(0.0, min(x+a,L)-max(x,nx))
-        return contact
-
-    ordered = order_items()
-    best_plan, best_score = None, -1e18
-    nodes = 0
-    node_limit = 2500
-    placed = []
-
-    def candidates_for(item):
-        a0, b0 = item["a"], item["b"]
-        dims = [(a0,b0)]
-        if abs(a0-b0) > 1e-6:
-            dims.append((b0,a0))
-        candidates = set()
-        for a,b in dims:
-            xs = {0.0, round(L-a,3)}
-            ys = {0.0, round(W-b,3)}
-            if footprint == "L-тәрізді":
-                xs.add(round(L-float(notch_width)-a,3))
-                ys.add(round(W-float(notch_height)-b,3))
-            for old in placed:
-                xs.update((round(old["X"]+old["Ұзындығы"],3), round(old["X"]-a,3)))
-                ys.update((round(old["Y"]+old["Ені"],3), round(old["Y"]-b,3)))
-            for x in xs:
-                for y in ys:
-                    if x < -1e-6 or y < -1e-6 or x+a > L+1e-6 or y+b > W+1e-6:
-                        continue
-                    r={"Бөлме":item["name"],"Ұзындығы":a,"Ені":b,"X":x,"Y":y}
-                    if not room_fits_footprint(r, polygon):
-                        continue
-                    if any(
-                        min(x+a,o["X"]+o["Ұзындығы"]) > max(x,o["X"])+1e-5 and
-                        min(y+b,o["Y"]+o["Ені"]) > max(y,o["Y"])+1e-5
-                        for o in placed
-                    ):
-                        continue
-                    candidates.add((round(x,3),round(y,3),round(a,3),round(b,3)))
-        scored=[]
-        for x,y,a,b in candidates:
-            r={"Бөлме":item["name"],"Ұзындығы":a,"Ені":b,"X":x,"Y":y}
-            shared=sum(exact_touch(r,o) for o in placed)
-            wall=boundary_contact(r)
-            is_hall=any(t in item["name"].lower() for t in hall_tokens)
-            center=abs((x+a/2)-L/2)/max(L,1)+abs((y+b/2)-W/2)/max(W,1)
-            # Бөлмелерді бос кеңістікте қалдырмай, контурға және көршілеріне жанастыру.
-            score=shared*5.0 + wall*(1.5 if not is_hall else 0.5)
-            if is_hall:
-                score -= center*2.0
-            else:
-                # Жатын/қонақ бөлме/асүйдің сыртқы терезе қабырғасына жанасуын қолдау.
-                n=item["name"].lower()
-                if any(k in n for k in ("жатын","қонақ","ас үй","асүй")):
-                    score += wall*1.5
-            scored.append((score,r))
-        scored.sort(key=lambda z:z[0],reverse=True)
-        return [r for _,r in scored[:24]]
-
-    def complete_score():
-        # Әр бөлме басқа бөлмемен дәл жанасуы керек; бүкіл бөлме графы байланысқан болсын.
-        n=len(placed)
-        graph=[set() for _ in range(n)]
-        shared_total=0.0
-        for i in range(n):
-            for j in range(i+1,n):
-                c=exact_touch(placed[i],placed[j])
-                if c>0:
-                    graph[i].add(j); graph[j].add(i); shared_total+=c
-        hall_ids=[i for i,r in enumerate(placed) if any(t in r["Бөлме"].lower() for t in hall_tokens)]
-        if not hall_ids:
-            return None
-        reachable=set(hall_ids); stack=list(hall_ids)
-        while stack:
-            k=stack.pop()
-            for j in graph[k]:
-                if j not in reachable:
-                    reachable.add(j); stack.append(j)
-        if len(reachable)!=n:
-            return None
-        # Кіреберіс болса, дәлізбен тікелей жанасуы міндетті.
-        entrances=[i for i,r in enumerate(placed) if any(t in r["Бөлме"].lower() for t in ("кіреберіс","тамбур"))]
-        if entrances and not any(graph[i].intersection(set(hall_ids)) for i in entrances):
-            return None
-        boundary=sum(boundary_contact(r) for r in placed)
-        room_area=sum(r["Ұзындығы"]*r["Ені"] for r in placed)
-        coverage=room_area/max(available,1.0)
-        # Дәлізге тікелей жанасатын бөлмелер санына айқын басымдық береміз.
-        # Бұл бөлмелердің бір-бірінен өтіп қана жететін тізбекке айналуын азайтады.
-        direct_hall_contacts = 0
-        for i,r in enumerate(placed):
-            if i in hall_ids or any(t in r["Бөлме"].lower() for t in ("кіреберіс","тамбур")):
-                continue
-            if any(exact_touch(r, placed[j]) > 0 for j in hall_ids):
-                direct_hall_contacts += 1
-        # Дәлізді шамадан тыс үлкен қылмай, бірақ барлық бөлмеге жалғасатын өзек болуын қолдау.
-        hall_area=sum(r["Ұзындығы"]*r["Ені"] for r in placed if any(t in r["Бөлме"].lower() for t in hall_tokens))
-        hall_ratio=hall_area/max(room_area,1.0)
-        score=shared_total*8.0 + boundary*1.7 + coverage*12.0 + direct_hall_contacts*5.0 - max(0.0,hall_ratio-0.22)*35.0
-        return score
-
-    def dfs(index):
-        nonlocal nodes,best_plan,best_score
-        if nodes>=node_limit:
-            return
-        if index>=len(ordered):
-            score=complete_score()
-            if score is not None and score>best_score:
-                best_score=score
-                best_plan=clean_rooms(pd.DataFrame(placed))
-            return
-        nodes+=1
-        item=ordered[index]
-        for r in candidates_for(item):
-            placed.append(r)
-            # Қазірдің өзінде орналасқан әр бөлме дәлізбен немесе басқа бөлмемен жанасып тұруы тиіс.
-            if index==0 or any(exact_touch(r,o)>0 for o in placed[:-1]):
-                dfs(index+1)
-            placed.pop()
-
-    dfs(0)
-    if best_plan is not None:
-        # Қосымша бөлме/холл/резерв жасалмайды: тек AI ұсынған бөлмелер қалады.
-        completed = clean_rooms(best_plan)
-        validate_architectural_plan(completed,L,W,footprint,notch_width,notch_height)
-        polygon_check = get_footprint_polygon(L,W,footprint,notch_width,notch_height)
-        for _, rr in completed.iterrows():
-            if not room_fits_footprint(rr, polygon_check):
-                raise ValueError(f"{rr['Бөлме']} контурдан шығып кетті.")
-        if check_collisions(completed):
-            raise ValueError("Бөлмелер бір-бірімен қабаттасты.")
-        placed_area = float((completed["Ұзындығы"] * completed["Ені"]).sum())
-        if abs(placed_area - available) > max(0.02, available * 0.0005):
-            raise ValueError(
-                f"Сұралған бөлмелер {placed_area:.1f} м² ғана алып тұр, ал контур {available:.1f} м². "
-                "Қосымша бөлме қоспай, өлшемдерді қайта оңтайландыру қажет."
-            )
-        completed.attrs["utilization"] = placed_area / available
-        completed.attrs["unallocated_area"] = max(0.0, available - placed_area)
-        return completed
-
-    raise ValueError(
-        f"Бөлмелер ауданы {total_area:.1f} м², контурдың қолжетімді ауданы {available:.1f} м². "
-        "Бөлмелерді қабаттастырмай, өзара жанастырып және дәлізге қосып орналастыру шешімі табылмады. "
-        "AI бөлме өлшемдерін үй габаритіне сай қайта ұсынуы немесе контур өлшемдері өзгертілуі керек."
-    )
-
-
-def fill_unallocated_floor_area(plan, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """Үй контуры ішіндегі жоспарланбаған қалдықты өлшеп, холл/құрылым аймақтарына бөледі.
-
-    Бұл бөлме өлшемдерін созбайды және бар бөлмелерді жылжытпайды. Ортогональ
-    контур мен бөлмелердің Y шекаралары бойынша бос аралықтарды тікбұрыштарға
-    жіктейді. Кең әрі пайдалануға болатын қалдықтар холл сегменттері болады;
-    өте жіңішке қалдықтар құрылымдық/қабырға резерві ретінде белгіленеді.
-    """
-    base = clean_rooms(plan)
-    L, W = float(house_length), float(house_width)
-    eps = 1e-5
-    y_edges = {0.0, W}
-    if footprint == "L-тәрізді":
-        y_edges.add(max(0.0, W-float(notch_height)))
-    for _, r in base.iterrows():
-        y_edges.add(max(0.0, min(W, float(r["Y"]))))
-        y_edges.add(max(0.0, min(W, float(r["Y"])+float(r["Ені"]))))
-    ys = sorted(y_edges)
-
-    # Әр көлденең белдеудегі бос X аралықтарын табу.
-    bands = []
-    for y0, y1 in zip(ys[:-1], ys[1:]):
-        if y1-y0 <= eps:
-            continue
-        ym = (y0+y1)/2
-        xmax = L
-        if footprint == "L-тәрізді" and ym > W-float(notch_height)+eps:
-            xmax = L-float(notch_width)
-        intervals = [(0.0, xmax)] if xmax > eps else []
-        occupied = []
-        for _, r in base.iterrows():
-            ry0, ry1 = float(r["Y"]), float(r["Y"])+float(r["Ені"])
-            if ry0 < ym+eps and ry1 > ym-eps:
-                occupied.append((float(r["X"]), float(r["X"])+float(r["Ұзындығы"])))
-        occupied.sort()
-        for ox0, ox1 in occupied:
-            nxt=[]
-            for ix0, ix1 in intervals:
-                if ox1 <= ix0+eps or ox0 >= ix1-eps:
-                    nxt.append((ix0,ix1))
-                else:
-                    if ox0 > ix0+eps: nxt.append((ix0,min(ox0,ix1)))
-                    if ox1 < ix1-eps: nxt.append((max(ox1,ix0),ix1))
-            intervals=nxt
-        bands.append((y0,y1,[(round(a,4),round(b,4)) for a,b in intervals if b-a>eps]))
-
-    # Бірдей X аралықтарын көршілес белдеулер бойынша тігінен біріктіру.
-    active = {}
-    rects = []
-    for y0,y1,intervals in bands:
-        current=set(intervals)
-        for key, start_y in list(active.items()):
-            if key not in current:
-                rects.append((key[0], start_y, key[1]-key[0], y0-start_y))
-                del active[key]
-        for key in current:
-            if key not in active:
-                active[key]=y0
-    for key,start_y in active.items():
-        rects.append((key[0],start_y,key[1]-key[0],W-start_y))
-
-    additions=[]
-    idx=1
-    for x,y,a,b in rects:
-        area=a*b
-        if area < 0.04:
-            continue
-        # Қалдық өтетін жолға жарамды болса — холл сегменті; тар жолақ — құрылымдық резерв.
-        if min(a,b) >= 1.05:
-            name=f"Қосымша холл {idx}"
-        else:
-            name=f"Құрылымдық резерв {idx}"
-        additions.append({"Бөлме":name,"Ұзындығы":a,"Ені":b,"X":x,"Y":y})
-        idx += 1
-    if additions:
-        result=pd.concat([base,pd.DataFrame(additions)],ignore_index=True)
-    else:
-        result=base
-    result=clean_rooms(result)
-
-    # Есептік жабылу: бөлме + холл + құрылым резерві контур ауданын толық жабуы тиіс.
-    target=L*W-(float(notch_width)*float(notch_height) if footprint=="L-тәрізді" else 0.0)
-    used=float((result["Ұзындығы"]*result["Ені"]).sum())
-    if abs(target-used) > max(0.05,target*0.002):
-        raise ValueError(f"Контур толық бөлінбеді: {target-used:.2f} м² есептелмеген қалдық қалды.")
-    return result
-
-def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """Gemini сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
-    model_name = "gemini-3.5-flash-lite"
+def generate_ai_rooms(prompt, api_key, house_length, house_width):
+    """Claude сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
+    model_name = "claude-sonnet-5-5"
     try:
-        configured_model = st.secrets.get("GEMINI_MODEL")
-        if configured_model:
-            candidate_model = str(configured_model).strip()
-            # Ескі, қолжетімсіз модель атауы конфигурацияда қалып қойса да,
-            # жаңа ұсынылған модельді қолданамыз.
-            if candidate_model and candidate_model != "gemini-2.5-flash":
-                model_name = candidate_model
+        configured_model = st.secrets.get("CLAUDE_MODEL")
+        if configured_model and str(configured_model).strip():
+            model_name = str(configured_model).strip()
     except Exception:
         pass
 
     if not api_key:
-        raise ValueError("GEMINI_API_KEY көрсетілмеген.")
+        raise ValueError("ANTHROPIC_API_KEY көрсетілмеген.")
 
-    client = genai.Client(api_key=api_key)
+    client = anthropic.Anthropic(api_key=api_key)
     user_request = (prompt or "").strip()
     if not user_request:
-        raise ValueError("Алдымен бөлмелер тізімін немесе архитектуралық талаптарыңызды енгізіңіз.")
+        user_request = "Ыңғайлы, функционалды бір қабатты тұрғын үй жоспарын жаса."
 
     instruction = f"""
-СЕН — ТҰРҒЫН ҮЙ ЖОСПАРЛАУШЫСЫ ЖӘНЕ ФУНКЦИОНАЛДЫҚ ЗОНАЛАУ МАМАНЫСЫҢ.
-Негізгі жұмысты өзің орында: пайдаланушының еркін, күрделі мәтінін талда,
-бөлмелер құрамын анықта, олардың өзара байланысын жоспарла және өлшемдерін таңда.
-Жай ғана бөлмелер тізімін жасама — өмір сүруге ыңғайлы логикалық жоспар құрастыр.
+Сен тәжірибелі сәулетші-жобалаушы және тұрғын үй кеңістігін жоспарлау маманысың.
+Пайдаланушының еркін мәтіндегі тапсырмасын мұқият талда. Тек бір ғана дайын үлгіні
+қайталама; әр сұранысқа сәйкес бөлмелердің құрамы мен өлшемдерін жеке таңда.
 
-ҮЙДІҢ СЫРТҚЫ ГАБАРИТІ:
+ҮЙДІҢ СЫРТҚЫ ШЕКАРАСЫ (өзгертуге болмайды):
 Ұзындығы: {float(house_length):g} м
 Ені: {float(house_width):g} м
-Жалпы ауданы (сыртқы тікбұрыш): {float(house_length) * float(house_width):.2f} м²
-Сыртқы контур: {footprint}. L-тәрізді болса, жоғарғы оң жақ ойығы {notch_width:.2f} × {notch_height:.2f} м.
-Бұл габариттер — міндетті шектеу. Ешбір бөлме сыртқа шықпасын және L-контурдың ойығына түспесін.
 
 ПАЙДАЛАНУШЫНЫҢ ТАПСЫРМАСЫ:
 {user_request}
 
-МІНДЕТТІ АРХИТЕКТУРАЛЫҚ ТАЛАПТАР:
-1. Сұраныстан барлық талаптарды шығар: үй ауданы, жатын бөлмелер саны,
-   дәретхана/санузел саны, ас үй, қонақ бөлме, кіреберіс, дәліз, гардероб,
-   қойма, гараж және өзге арнайы бөлмелер. Нақты көрсетілген санды сақта.
-2. ФУНКЦИОНАЛДЫҚ ЗОНАЛАУ:
-   - Кіреберіс (тамбур/холл) үйдің сыртқы кіретін есігі орналасатын аймақ болсын.
-   - Кіреберіс міндетті түрде дәлізге тікелей жалғассын.
-   - Дәлізді үйдің орталық бөлігіне жақын орналастыр (геометриялық ортасы
-     міндетті емес): ол кіреберістен басталатын негізгі тарату/циркуляция
-     өзегі болсын. Дәліздің бойынан жеке және қоғамдық аймақтарға қысқа жолмен
-     кіру қарастырылсын.
-   - Дәлізді бір үлкен тікбұрышты бөлме ретінде ғана емес, қажет болса L/T
-     тәрізді байланысатын сегменттер ретінде жоспарла; бірақ әр сегменттің
-     атауы қайталанбауы үшін біртұтас «Дәліз» контурын қолдануға тырыс.
-   - Жатын бөлмелерді тыныш/жеке аймаққа топтастыр; оларды ас үйдің ішінен
-     немесе басқа бөлменің ішінен өту арқылы ғана қолжетімді етпе.
-   - Ас үй қонақ бөлмеге жақын немесе ашық жоспарлы түрде онымен тікелей
-     байланысқан болсын. Ас үйге жатын бөлме арқылы кіргізбе.
-   - Дәретхана/санузел дәлізден қолжетімді болсын; ас үймен тікелей ортақ
-     есік жасама. Егер бөлек жуынатын бөлме сұралса, оны да дәлізге жақын қой.
-   - Екі дәретхана сұралса, екеуін де жоспарға енгіз; біреуін жоғалтпа.
-   - Кіреберіс пен дәлізді кішкентай қалдық кеңістік ретінде емес, нақты
-     пайдаланылатын бөлмелер ретінде есепте.
-3. АУДАНДЫ БӨЛУ:
-   - Пайдаланушы нақты жалпы ауданды атаса, оны нысаналы аудан деп қабылда.
-   - Пайдалы бөлмелердің аудандарын үйдің жалпы ауданынан асырма.
-   - Қабырға/құрылымға қажет резерв қалдыру; бөлмелердің аудандарын шынайы
-     пропорцияда бөл. Қонақ бөлме мен ас үйге жеткілікті орын бөл.
-   - Бөлме өлшемдері нақты тұрғын үйге сай болсын. Бағдарлық минимумдар:
-     жеке дәретхана 1.2×1.5 м (ауданы кемінде 1.8 м²),
-     ванна/душы бар санузел 1.8×2.2 м (шамамен 4.0 м²),
-     біріктірілген шағын санузел кемінде 1.6×2.0 м,
-     жатын бөлме кемінде 3.0×3.0 м, асүй кемінде 2.4×3.0 м.
-   - Дәліздің таза ені кемінде 1.1 м болсын; 1.2–1.5 м тек бастапқы
-     бағдар, міндетті жоғарғы шек емес. Дәліздің ұзындығы мен жалпы ауданына
-     жасанды максимум қойма: барлық бөлмеге жету үшін қажет болса ұзарт немесе
-     L/T-тәрізді тармақталған холл-дәліз жүйесін жоспарла.
-     Кіреберіс/тамбур шамамен 1.8×2.0 м немесе одан үлкен болсын.
-   - Санузелге есік ашылуы, унитаз алдындағы бос орын және раковина/душ
-     орналасуы ескерілсін; 1×1 м сияқты шынайы емес өлшемдерге жол берме.
-   - Өлшемдер эргономикалық жобалау бағдарларына сай таңдалсын; Қазақстанның
-     міндетті құрылыс нормасының нақты тармағы тексерілмесе, оны заңды норма деп
-     көрсетпе. Күмәнді немесе сыймайтын талаптарды notes ішінде ашық түсіндір.
-   - Бөлме ауданы пайдаланушы кестесінде көрсетілсе, оны нысаналы аудан ретінде
-     сақта; сыймаса, үнсіз өзгертпей, notes ішінде себебін көрсет.
-4. ҚОЛЖЕТІМДІЛІК ЖӘНЕ БАЙЛАНЫС:
-   - Әр бөлмеге дәлізден немесе ортақ қоғамдық аймақтан кіру мүмкін болсын.
-   - Ешбір бөлме тұйықталып қалмасын; бір бөлмеден екіншісіне өтуге мәжбүр
-     ететін жоспар жасама (ашық асүй-қонақ бөлме ерекшелік болуы мүмкін).
-   - Дәлізді бөлмелердің арасындағы байланыс ретінде арнайы бөлме деп қос.
-5. ӨЛШЕМ МЕН СЫЙЫМДЫЛЫҚ:
-   - Әр бөлменің функциясына сай ұзындығы мен енін таңда. X/Y координаталарын
-     беруге болады, бірақ олар міндетті емес: жүйенің геометриялық ядросы
-     бөлмелерді нақты сыртқы контурдың ішіне өзі орналастырады.
-   - Ешбір бөлме сыртқы шекарадан шықпасын және бір-бірімен қабаттаспасын. Дәліз басқа бөлмелерге жанасып, есік арқылы байланыссын.
-   - Бөлмелерді жай қатарға тізіп, олардың өлшемдерін үйді толтыру үшін
-     пропорционалды созба. Әр бөлменің өлшемі оның функциясына сай сақталсын.
-   - Бірдей өлшемді барлық бөлмеге беруге қатаң тыйым салынады: әр бөлменің
-     ауданы функциясына қарай бөлек есептелсін.
-   - Бөлмелер мен дәлізді үй габаритіне логикалық таратып орналастыр.
-   - Бөлмелерді контурдың ішінде кездейсоқ қалқып тұрған жеке тікбұрыштар етіп қойма: әр бөлме кемінде бір немесе бірнеше бөлменің қабырғасына дәл жанассын; дәлізден жетуге болатын біртұтас жоспар құр.
-   - Үйдің сыртқы периметрін тиімді пайдалан: жатын бөлме, қонақ бөлме және асүй сияқты күндізгі/тұрғын бөлмелерді мүмкіндігінше сыртқы қабырғаға жанастыр; ішкі аймақта дәліз, санитарлық торап, қойма сияқты терезесіз функциялар орналасуы мүмкін.
-   - Бөлмелердің арасына жоспарланбаған бос саңылау қалдырма. Қабырға қалыңдығы мен есік ойығы кейін есептеледі; бөлмелердің геометриялық шекаралары бір-біріне түйісуі керек.
-   75% сияқты қатаң аудан шегін қолданба: пайдаланушы сұрамаған бөлмені
-     ойдан қоспа және бөлме өлшемдерін аудан пайызын толтыру үшін созба.
-   - Үйдің оң/сол жақ бөліктерін, ортасын және кіреберіс бағытын пайдаланып,
-     жоспарды бүкіл габаритке біркелкі әрі логикалық тарат.
-   - Дәліз тек жеке бөлме атауы болып қалмасын: ол кіреберіс пен жатын,
-     қоғамдық және санитарлық аймақтарды нақты геометриялық түрде жалғастырсын.
-   - Үйдің пайдалы ауданын жоспарлау кестесінде толық есепте: негізгі бөлмелер,
-     кіреберіс, дәліз/холл, қойма/гардероб және қажет техникалық аймақтар.
-     Пайдаланушы сұрамаған жатын бөлме не санитарлық бөлмені қоспа.
-     Қалған ауданға ең алдымен ыңғайлы холл/дәліз және қажет болса қойма ұсын;
-     дәлізді тек аудан толтыру үшін шектен тыс кеңейтпе. Геометриялық ядро
-     контурдың есептелмеген қалдығын бөлек сегменттерге жіктейді.
-   - Егер пайдаланушы сұраған бағдарлама габаритке сыймаса, бөлмелерді
-     негізсіз алып тастама. "notes" өрісінде нақты қай талаптар сыймайтынын
-     және қандай өзгеріс қажет екенін жаз.
-6. ҰСЫНЫЛҒАН БӨЛМЕЛЕРДІҢ РЕТІ:
-   - Бөлмелер тізімін кеңістіктік қатарлармен ретте: кіреберіс/дәліз аймағы,
-     қоғамдық аймақ (қонақ бөлме + ас үй), жеке аймақ (жатын бөлмелер),
-     санитарлық аймақ. Бір қатардағы бөлмелер бір-біріне жанасып орналасуы
-     мүмкін болатындай рет бер. Ретті кездейсоқ жасама.
-7. ЕСІК ЖӘНЕ БАЙЛАНЫС: әр бөлме үшін "connects_to" массивін қай бөлмелермен есік арқылы жалғасатынын көрсетіп қайтар. "entry_wall" сыртқы есік қай бөлменің қай қабырғасында екенін көрсетсін. Бөлмелердің жай жанасуы есік бар дегенді білдірмейді.
-8. Жоспарды торға қатарлап тізбе. Дәліз орталық тарату өзегі болсын; қоғамдық аймақ (қонақ бөлме/асүй) және жеке аймақ (жатын бөлмелер) логикалық бөлек орналассын. Әр бөлме өлшемін функциясына сай сақта.
-9. Тек JSON қайтар. JSON-нан тыс түсініктеме қоспа.
+ЖОСПАРЛАУ ЕРЕЖЕЛЕРІ:
+1. Пайдаланушы атаған бөлмелерді, олардың санын, қабат/гараж/терраса/кабинет/
+   гардероб/қойма сияқты арнайы талаптарды мүмкіндігінше толық орында.
+2. Пайдаланушы нақты бөлме санын көрсетсе, оны өзгертпе. Көрсетпесе, үй көлеміне
+   сай қажетті бөлмелерді өзің таңда; 5–9 бөлмемен шектелме.
+3. Пайдаланушы бөлме өлшемдерін көрсетсе, сол өлшемдерді сақта. Көрсетпесе,
+   бөлме мақсатына сай шынайы өлшем таңда.
+4. Барлық бөлмелердің аудандарының қосындысы үйдің жалпы ауданынан аспасын.
+   Бөлмелерді берілген үй габаритіне орналастыруға болатын өлшемдер таңда.
+5. Ұзындық пен енді шатастырма: бөлме өлшемдері оң сан болсын. Әр бөлменің
+   ұзындығы үй ұзындығынан, ені үй енінен аспасын. Қажет болса бөлмені бұруға
+   болатын өлшем бер.
+6. Ешбір бөлмені пайдаланушы сұрамағандықтан ғана алып тастама. Сұраныс
+   физикалық тұрғыдан сыймаса, JSON ішіндегі "notes" өрісінде нақты себебін жаз.
+7. Тек бөлме тізімін қайтар. Координаталарды бағдарлама өзі есептейді.
+8. Бөлмелерді бір-біріне қабырғалары тиіп тұратындай етіп, қатар-қатар
+   орналастыруға болатын ретпен бер. Бөлмелер арасында бос дәліз/саңылау
+   қалдырма; дәліз керек болса, оны жеке «Дәліз» бөлмесі ретінде қос
+   (атауы дәл «Дәліз», тек бір рет). Бағдарлама дәлізді үйдің ортасына
+   қойып, қалған барлық бөлмені оның екі жағына түйістіреді, сондықтан
+   дәліз бөлмелерді бір-бірімен байланыстырады.
+9. Үйдің сыртқы шекарасынан ешбір бөлме шықпасын. Бөлмелердің жалпы
+   орналасуы үйдің ішкі ауданын толық жапсын; сыртта қалған аймақ болмауы керек.
+10. Бөлмелердің өлшемдері ұсыныс ретінде беріледі: бағдарлама шекараны
+    саңылаусыз жабу үшін қатарлар мен бөлме өлшемдерін пропорционалды түзетуі мүмкін.
 
-МІНДЕТТІ JSON ПІШІМІ:
+11. "requested" өрісіне пайдаланушы тапсырмада атаған әр бөлменің атауын жаз:
+    бір бөлме — бір жол (мысалы, «3 жатын бөлме» болса: «Жатын бөлме 1»,
+    «Жатын бөлме 2», «Жатын бөлме 3»). Бұл атаулардың БӘРІ "rooms" тізімінде
+    дәл сол жазылуымен болуы МІНДЕТТІ. Пайдаланушы сұраған ешбір бөлмені
+    түсіріп қалдырма: орын тар болса, бөлмені кішірейтіп бер, бірақ өшірме.
+    Дәліз сұралса, оны да "requested" ішіне «Дәліз» деп қос.
+
+12. «Кіре беріс» пен «Дәретхана» сұралса, оларды дәл осылай атап жеке бөлме
+    ретінде бер. Бағдарлама кіре берісті дәліздің бір басына, дәретхананы
+    дәліздің аяқ жағына өзі қояды.
+
+МІНДЕТТІ JSON ПІШІМІ (JSON-нан тыс мәтін қоспа):
 {{
   "rooms": [
-    {{"name": "Кіреберіс", "length": 2.0, "width": 2.0, "x": 0.0, "y": 0.0}},
-    {{"name": "Дәліз", "length": 7.0, "width": 1.3, "x": 2.0, "y": 2.5}},
-    {{"name": "Қонақ бөлме", "length": 5.0, "width": 4.5, "x": 0.0, "y": 8.0}},
-    {{"name": "Ас үй", "length": 3.0, "width": 3.0, "x": 5.0, "y": 8.0}},
-    {{"name": "Жатын бөлме 1", "length": 3.5, "width": 3.5, "x": 9.0, "y": 8.0}},
-    {{"name": "Жатын бөлме 2", "length": 3.5, "width": 3.2, "x": 9.0, "y": 4.5}},
-    {{"name": "Санузел", "length": 2.0, "width": 2.0, "x": 2.0, "y": 0.0}}
+    {{"name": "Қонақ бөлме", "length": 5.0, "width": 4.0}}
   ],
-  "notes": "Ескерту немесе бос жол"
+  "requested": ["Қонақ бөлме"],
+  "notes": "Қажет болса қысқаша ескерту, әйтпесе бос жол"
 }}
 """
 
-    last_error = None
-
-    for attempt in range(1, 4):
-        current_instruction = instruction
-        if last_error:
-            current_instruction += f"""
-
-АЛДЫҢҒЫ ЖОСПАР ҚАБЫЛДАНБАДЫ. ҚАТЕЛЕРДІ ТҮЗЕТІП, ЖАҢА ЖОСПАР ҚҰР:
-{last_error}
-
-ҚАЙТА ЖОБАЛАУ ТАЛАПТАРЫ:
-- Барлық бөлмелерді үйдің бүкіл аумағына логикалық таратып орналастыр.
-- Бөлмелердің өлшемдерін бірдей қылма; функциясына сай нақтыла.
-- Бөлмелерді үйдің габаритіне логикалық таратып орналастыр, бірақ аудан пайызын
-  толтыру үшін бөлмелерді созба және ойдан қойма/дәліз қоспа.
-- Үй контурының ішінде пайдаланылмай қалған ірі бос тікбұрыш қалдырма.
-  Әрбір бос аймақты нақты функциямен шеш: негізгі дәліз/холлға қос,
-  немесе пайдаланушы сұранысына сай қойма/техникалық бөлме ретінде жоспарла.
-  Бөлмені аудан пайызын толтыру үшін үлкейтпе және бөлмелерді қабаттастырма.
-- Дәлізді өлшеммен шектеме: ол кіреберістен басталып, әр бөлмеге есік
-  орналастыруға болатын үздіксіз ортақ қатынас кеңістігі болсын. Қажет болса
-  L/T-тәрізді тармақталсын; тек бір қысқа тікбұрышпен шектелме.
-- Координаталарды нақты қайта есепте. Бұрынғы қате координаталарды көшірме.
-- Егер бөлмелердің ауданы қолжетімді контур ауданынан аз болса да, пішін/өлшем қатынасы
-  салдарынан сыймаса, әр бөлменің функциясына сай ұзындығы мен енін қайта таңда.
-- Жатын бөлмені кемінде 9 м², асүйді кемінде 7.2 м², жеке дәретхананы кемінде 1.8 м²,
-  жуынатын бөлмені кемінде 3.2 м² және дәліз енін кемінде 1.1 м сақта.
-- Алдымен бөлмелерді сыртқы контурға сыйғызатын өлшемдерді таңда; бөлмелердің жалпы
-  ауданы үй ауданына тең болуы міндетті емес. Қабырға мен инженерлік аймақтарға резерв қалдыр.
-- Дәлізді кіреберіске және барлық негізгі бөлмелерге жанастырып, байланыс графын толықтыр.
-"""
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=current_instruction,
-                config={"response_mime_type": "application/json"}
-            )
-
-            answer = getattr(response, "text", None)
-            if not answer:
-                raise ValueError("Gemini бос жауап қайтарды.")
-
-            answer = answer.strip()
-            answer = re.sub(r"^```(?:json)?\s*", "", answer, flags=re.IGNORECASE)
-            answer = re.sub(r"\s*```$", "", answer)
-            if not answer.startswith("{"):
-                match = re.search(r"\{[\s\S]*\}", answer)
-                if not match:
-                    raise ValueError("Gemini жауабынан JSON табылмады.")
-                answer = match.group(0)
-
-            data = json.loads(answer)
-            rooms_data = data.get("rooms") if isinstance(data, dict) else None
-            if not isinstance(rooms_data, list) or not rooms_data:
-                note = data.get("notes", "") if isinstance(data, dict) else ""
-                raise ValueError(note or "Gemini жауабында бөлмелер тізімі жоқ.")
-
-            result = []
-            for index, item in enumerate(rooms_data, start=1):
-                if not isinstance(item, dict):
-                    raise ValueError(f"{index}-бөлменің дерек пішімі қате.")
-                name = item.get("name", item.get("Бөлме"))
-                length = item.get("length", item.get("Ұзындығы"))
-                width = item.get("width", item.get("Ені"))
-                if name is None or length is None or width is None:
-                    raise ValueError(f"{index}-бөлмеде атауы, ұзындығы немесе ені жоқ.")
-                result.append({
-                    "Бөлме": str(name).strip(),
-                    "Ұзындығы": float(length),
-                    "Ені": float(width),
-                    "X": 0.0,
-                    "Y": 0.0
-                })
-
-            # ---------------------------------------------------------
-            # ПАЙДАЛАНУШЫ СҰРАНЫСЫНДАҒЫ МІНДЕТТІ БӨЛМЕЛЕРДІ ҚАЛПЫНА КЕЛТІРУ
-            # Gemini бөлме түрін шатастырса (мысалы, дәретхананың орнына
-            # екінші жуынатын бөлме берсе), нақты талап жоғалмауы керек.
-            # ---------------------------------------------------------
-            request_l = user_request.lower().replace("ё", "е")
-
-            def has_room(keys):
-                return any(any(k in str(r["Бөлме"]).lower() for k in keys) for r in result)
-
-            def add_room(name, length, width):
-                result.append({"Бөлме": name, "Ұзындығы": float(length), "Ені": float(width), "X": 0.0, "Y": 0.0})
-
-            # Жатын бөлмелер саны — пайдаланушы көрсеткен санмен бірдей болуы тиіс.
-            bedroom_match = re.search(r"(\d+)\s*(?:дана\s*)?жатын\s*бөлме", request_l)
-            if bedroom_match:
-                expected_bedrooms = int(bedroom_match.group(1))
-                current_bedrooms = [r for r in result if any(k in r["Бөлме"].lower() for k in ["жатын", "спальн"])]
-                while len(current_bedrooms) < expected_bedrooms:
-                    idx = len(current_bedrooms) + 1
-                    add_room(f"Жатын бөлме {idx}", 3.6, 3.6)
-                    current_bedrooms.append(result[-1])
-                if len(current_bedrooms) > expected_bedrooms:
-                    keep = 0
-                    filtered = []
-                    for r in result:
-                        if any(k in r["Бөлме"].lower() for k in ["жатын", "спальн"]):
-                            keep += 1
-                            if keep > expected_bedrooms:
-                                continue
-                        filtered.append(r)
-                    result = filtered
-            elif any(k in request_l for k in ["жатын бөлме", "спальн"]) and not has_room(["жатын", "спальн"]):
-                add_room("Жатын бөлме 1", 3.6, 3.6)
-
-            # Асүй, жуынатын бөлме және жеке дәретхана — бөлек функциялар.
-            if any(k in request_l for k in ["ас үй", "асүй", "кухн"]) and not has_room(["ас үй", "асүй", "кухн"]):
-                add_room("Ас үй", 3.0, 3.2)
-            if any(k in request_l for k in ["жуынатын бөлме", "ванна", "душ"]) and not has_room(["жуынатын", "ванна", "душ"]):
-                add_room("Жуынатын бөлме", 2.0, 2.2)
-            if any(k in request_l for k in ["дәретхана", "туалет", "wc"]) and not has_room(["дәретхана", "туалет", "wc"]):
-                add_room("Дәретхана", 1.2, 1.5)
-            if any(k in request_l for k in ["дәліз", "холл"]) and not has_room(["дәліз", "холл"]):
-                add_room("Дәліз", 6.0, 1.5)
-            if any(k in request_l for k in ["кіреберіс", "тамбур", "үйге кір"] ) and not has_room(["кіреберіс", "тамбур", "вход"]):
-                add_room("Кіреберіс", 2.0, 2.0)
-
-            # Бөлмелердің өлшемін функциясына қарай ықшамдау.
-            # ДӘЛІЗГЕ ҰЗЫНДЫҚ/АУДАН ШЕГІ ҚОЙЫЛМАЙДЫ: оның өлшемін AI ұсынады,
-            # ал геометриялық тексеріс кіреберіс пен барлық бөлмеге үздіксіз
-            # қатынас жасауға жеткілікті екенін тексереді. Дәлізді 1.5 м-ге
-            # күштеп кесу немесе ұзындығын 10 м-мен шектеу жасалмайды.
-            for r in result:
-                name = r["Бөлме"].lower()
-                a, b = float(r["Ұзындығы"]), float(r["Ені"])
-                if "дәліз" in name or "холл" in name:
-                    # Ұзындығы мен ені өзгеріссіз қалады; тек кейінгі
-                    # минималды таза ен және байланыс тексерістері қолданылады.
-                    pass
-                elif "жатын" in name or "спальн" in name:
-                    area = a * b
-                    if area > 16.0:
-                        factor = (16.0 / area) ** 0.5
-                        r["Ұзындығы"], r["Ені"] = a * factor, b * factor
-                elif "ас үй" in name or "асүй" in name or "кухн" in name:
-                    area = a * b
-                    if area > 14.0:
-                        factor = (14.0 / area) ** 0.5
-                        r["Ұзындығы"], r["Ені"] = a * factor, b * factor
-                elif any(k in name for k in ["жуынатын", "ванна", "душ", "санузел"]):
-                    area = a * b
-                    if area > 6.0:
-                        factor = (6.0 / area) ** 0.5
-                        r["Ұзындығы"], r["Ені"] = a * factor, b * factor
-                elif any(k in name for k in ["дәретхана", "туалет", "wc"]):
-                    area = a * b
-                    if area > 3.0:
-                        factor = (3.0 / area) ** 0.5
-                        r["Ұзындығы"], r["Ені"] = a * factor, b * factor
-
-            raw_plan = pd.DataFrame(result)
-            if raw_plan.empty:
-                raise ValueError("Gemini бос бөлме жоспарын жасады.")
-
-            # Маңызды: Gemini берген координаталарға соқыр сенбейміз.
-            # Өлшемдер AI-дан, ал нақты орналастыру координаталары геометриялық
-            # ядродан алынады. Осылайша бөлменің сыртқы контурдан шығу қатесі түзетіледі.
-            plan = place_ai_rooms_inside_footprint(
-                raw_plan, house_length, house_width, footprint, notch_width, notch_height
-            )
-            validate_architectural_plan(plan, house_length, house_width, footprint, notch_width, notch_height)
-
-            # Әр функцияға сай ең төменгі өлшемдер.
-            for _, room in plan.iterrows():
-                name = str(room["Бөлме"]).lower()
-                a, b = float(room["Ұзындығы"]), float(room["Ені"])
-                area = a * b
-                if "дәліз" in name and min(a, b) < 1.1:
-                    raise ValueError("Дәліздің ені кемінде 1.1 м болуы керек.")
-                if any(k in name for k in ["дәретхана", "туалет", "wc"]) and not any(
-                    k in name for k in ["ванна", "жуын", "душ", "санузел"]
-                ):
-                    if min(a, b) < 1.1 or area < 1.8:
-                        raise ValueError("Жеке дәретхана тым кішкентай; кемінде 1.2×1.5 м шамасын сақта.")
-                if any(k in name for k in ["санузел", "жуынатын", "ванна", "душ"]):
-                    if min(a, b) < 1.5 or area < 3.2:
-                        raise ValueError("Санузел тым кішкентай; кемінде шамамен 1.6×2.0 м жаса.")
-                if "жатын" in name and (min(a, b) < 2.7 or area < 9.0):
-                    raise ValueError("Жатын бөлме тым кішкентай; кемінде 9 м² және ені 2.7 м болсын.")
-                if "ас үй" in name or "асүй" in name:
-                    if min(a, b) < 2.4 or area < 7.2:
-                        raise ValueError("Асүй тым кішкентай; кемінде шамамен 2.4×3.0 м жаса.")
-
-            # Үй ауданының аз қамтылуы өздігінен қате емес: қабырға,
-            # инженерлік/техникалық аймақ және жоспарланбаған резерв болуы мүмкін.
-            # Бұрынғы 72% қатаң шегі дұрыс жоспарларды негізсіз қабылдамай тастайтын.
-            # Енді бос аумақты өлшеп, тек дәлізге тікелей жалғасатын ірі
-            # тікбұрышты бос бөліктерді қосымша холл ретінде белгілейміз.
-            house_area = float(house_length) * float(house_width)
-            used_area = float((plan["Ұзындығы"] * plan["Ені"]).sum())
-            utilization = used_area / house_area if house_area else 0.0
-            plan.attrs["utilization"] = utilization
-            plan.attrs["unallocated_area"] = max(0.0, house_area - used_area)
-            # Қалған аудан автоматты түрде ойдан шығарылған бөлмемен толтырылмайды.
-            # Оның орнына нақты бос аймақтар есептеліп, пайдаланушыға диагностикаланады.
-            free_rects = find_unallocated_rectangles(plan, house_length, house_width)
-            plan.attrs["unallocated_area"] = sum((r[1]-r[0])*(r[3]-r[2]) for r in free_rects)
-
-            # Пайдаланушы нақты сан көрсеткен негізгі бөлмелерді Gemini түсіріп
-            # қалдырмағанын тексеру.
-            bedroom_request = re.search(
-                r"(\d+)\s*(?:дана\s*)?(?:жатын\s*бөлме|спальн)", user_request, re.IGNORECASE
-            )
-            if bedroom_request:
-                expected_bedrooms = int(bedroom_request.group(1))
-                actual_bedrooms = sum(
-                    "жатын" in str(name).lower() or "спальн" in str(name).lower()
-                    for name in plan["Бөлме"]
-                )
-                if actual_bedrooms != expected_bedrooms:
-                    raise ValueError(
-                        f"Сұраныста {expected_bedrooms} жатын бөлме бар, "
-                        f"ал жоспарда {actual_bedrooms} ғана. Санын дәл сақта."
-                    )
-
-            toilet_request = re.search(
-                r"(\d+)\s*(?:дана\s*)?(?:дәретхана|туалет|санузел|сан\s*торап)",
-                user_request, re.IGNORECASE
-            )
-            if toilet_request:
-                expected_toilets = int(toilet_request.group(1))
-                toilet_names = [
-                    str(name).lower() for name in plan["Бөлме"]
-                    if any(k in str(name).lower() for k in ["дәретхана", "туалет", "санузел"])
-                ]
-                if len(toilet_names) != expected_toilets:
-                    raise ValueError(
-                        f"Сұраныста {expected_toilets} санитарлық бөлме сұралды, "
-                        f"ал жоспарда {len(toilet_names)} ғана. Санын дәл сақта."
-                    )
-
-            # Бөлмелер бір-бірінен алшақ қалмай, ортақ жоспар ретінде байланысуы керек.
-            # Қабырға қалыңдығы/есік ойығы үшін 0.25 м жуықтық рұқсат етіледі.
-            n = len(plan)
-            graph = {i: set() for i in range(n)}
-            for i in range(n):
-                a = plan.iloc[i]
-                for j in range(i + 1, n):
-                    b = plan.iloc[j]
-                    x_overlap = min(a["X"] + a["Ұзындығы"], b["X"] + b["Ұзындығы"]) - max(a["X"], b["X"])
-                    y_overlap = min(a["Y"] + a["Ені"], b["Y"] + b["Ені"]) - max(a["Y"], b["Y"])
-                    vertical_near = (
-                        abs((a["X"] + a["Ұзындығы"]) - b["X"]) <= 0.25 or
-                        abs((b["X"] + b["Ұзындығы"]) - a["X"]) <= 0.25
-                    ) and y_overlap >= 0.6
-                    horizontal_near = (
-                        abs((a["Y"] + a["Ені"]) - b["Y"]) <= 0.25 or
-                        abs((b["Y"] + b["Ені"]) - a["Y"]) <= 0.25
-                    ) and x_overlap >= 0.6
-                    if vertical_near or horizontal_near:
-                        graph[i].add(j)
-                        graph[j].add(i)
-
-            hall_indices = [
-                i for i, name in enumerate(plan["Бөлме"].astype(str).str.lower())
-                if "дәліз" in name or "холл" in name
-            ]
-            if not hall_indices:
-                raise ValueError("Жоспарда дәліз/холл жоқ. Кіреберістен тарайтын дәліз қос.")
-            # Кіреберіс дәлізге тікелей жанасуы тиіс.
-            entrance_indices = [
-                i for i, name in enumerate(plan["Бөлме"].astype(str).str.lower())
-                if "кіреберіс" in name or "тамбур" in name or "вход" in name
-            ]
-            if entrance_indices and not any(
-                graph[i].intersection(set(hall_indices)) for i in entrance_indices
-            ):
-                raise ValueError(
-                    "Кіреберіс дәлізге тікелей жалғаспаған. Кіреберісті дәлізге жанастыр."
-                )
-
-            reachable = set(hall_indices)
-            stack = list(hall_indices)
-            while stack:
-                node = stack.pop()
-                for neighbor in graph[node]:
-                    if neighbor not in reachable:
-                        reachable.add(neighbor)
-                        stack.append(neighbor)
-            disconnected = [
-                str(plan.iloc[i]["Бөлме"])
-                for i in range(n) if i not in reachable
-            ]
-            if disconnected:
-                raise ValueError(
-                    "Мына бөлмелер дәлізбен геометриялық тұрғыда байланыспаған: "
-                    + ", ".join(disconnected)
-                    + ". Оларды дәлізге жанастырып қайта орналастыр."
-                )
-
-            return plan
-
-        except Exception as error:
-            last_error = f"{type(error).__name__}: {error}"
-
-    raise ValueError(
-        "Gemini үш рет қайта жоспарлағанымен, жарамды планировка жасай алмады. "
-        "Жоспар автоматты түрде қате шаблонмен алмастырылған жоқ. Соңғы қате: "
-        + str(last_error)
+    response = client.messages.create(
+        model=model_name,
+        max_tokens=4096,
+        system=(
+            "Тек жарамды JSON қайтар: алдында да, соңында да түсіндірме "
+            "мәтін немесе Markdown белгілері болмасын."
+        ),
+        messages=[{"role": "user", "content": instruction}]
     )
 
-def generate_plan_with_fallback(prompt, api_key, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """Gemini қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
+    answer = "".join(
+        block.text for block in response.content
+        if getattr(block, "type", "") == "text"
+    )
+    if not answer:
+        raise ValueError("Claude бос жауап қайтарды. Сұранысты қысқартып қайта көріңіз.")
+
+    answer = answer.strip()
+    answer = re.sub(r"^```(?:json)?\s*", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"\s*```$", "", answer)
+    # Кейбір модель жауаптарына JSON-ның алды/соңына түсіндірме қосылып кетсе,
+    # бірінші толық объектіні бөліп аламыз.
+    if not answer.startswith("{"):
+        match = re.search(r"\{[\s\S]*\}", answer)
+        if not match:
+            raise ValueError("Claude жауабынан JSON табылмады.")
+        answer = match.group(0)
+
+    try:
+        data = json.loads(answer)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Claude жарамсыз JSON қайтарды: {exc}") from exc
+
+    rooms_data = data.get("rooms") if isinstance(data, dict) else None
+    if not isinstance(rooms_data, list) or not rooms_data:
+        note = data.get("notes", "") if isinstance(data, dict) else ""
+        raise ValueError(note or "Claude жауабында бөлмелер тізімі жоқ.")
+
+    result = []
+    for index, item in enumerate(rooms_data, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"{index}-бөлменің дерек пішімі қате.")
+        name = item.get("name", item.get("Бөлме"))
+        length = item.get("length", item.get("Ұзындығы"))
+        width = item.get("width", item.get("Ені"))
+        if name is None or length is None or width is None:
+            raise ValueError(f"{index}-бөлмеде атауы, ұзындығы немесе ені жоқ.")
+        result.append({
+            "Бөлме": str(name).strip(),
+            "Ұзындығы": float(length),
+            "Ені": float(width),
+            "X": 0.0,
+            "Y": 0.0
+        })
+
+    # Қайталанған атауларды нөмірлейміз: әйтпесе бөлмелер жоғалып кетер еді.
+    seen = {}
+    for item in result:
+        key = item["Бөлме"].strip().lower()
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            item["Бөлме"] = f"{item['Бөлме']} {seen[key]}"
+
+    # Пайдаланушы сұраған, бірақ Claude тізімге қоспаған бөлмелерді қосамыз.
+    present = {item["Бөлме"].strip().lower() for item in result}
+    requested = data.get("requested") if isinstance(data, dict) else None
+    added_rooms = []
+    if isinstance(requested, list):
+        for req_name in requested:
+            req_name = str(req_name).strip()
+            if req_name and req_name.lower() not in present:
+                result.append({
+                    "Бөлме": req_name, "Ұзындығы": 3.0, "Ені": 3.0,
+                    "X": 0.0, "Y": 0.0
+                })
+                present.add(req_name.lower())
+                added_rooms.append(req_name)
+
+    # Сұраныс мәтінінен біз өзіміз тапқан бөлмелер (кіре беріс, дәретхана т.б.)
+    # Claude жауабында жетіспесе, оларды да қосамыз.
+    taken = {item["Бөлме"].strip().lower() for item in result}
+    for wanted in parse_request_rooms(user_request):
+        have = sum(
+            1 for item in result
+            if re.search(wanted["pattern"], item["Бөлме"].lower())
+        )
+        for k in range(have, wanted["count"]):
+            name = unique_room_name(wanted["name"], taken, numbered=wanted["count"] > 1)
+            result.append({
+                "Бөлме": name, "Ұзындығы": wanted["length"],
+                "Ені": wanted["width"], "X": 0.0, "Y": 0.0
+            })
+            added_rooms.append(name)
+
+    ai_df = clean_rooms(pd.DataFrame(result))
+    if ai_df.empty:
+        raise ValueError("Claude бос бөлме жоспарын жасады.")
+
+    # auto_repair_rooms барлық бөлмені сақтайды: тар болса, өлшемін кішірейтіп
+    # орналастырады, бірақ ешбір бөлмені өшірмейді.
+    plan = auto_repair_rooms(ai_df, house_length, house_width)
+    collisions = check_collisions(plan)
+    if collisions:
+        raise ValueError("Жоспарда бөлмелер қабаттасып тұр: " + ", ".join(collisions))
+    plan.attrs["added_rooms"] = added_rooms
+    return plan
+
+def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
+    """Claude қолжетімсіз болса, сұраныстағы бөлмелерді жергілікті түрде орналастырады."""
+
+    def local_plan(reason):
+        try:
+            plan = build_local_plan_from_request(prompt, house_length, house_width)
+        except Exception:
+            plan = None
+        if plan is not None:
+            names = ", ".join(plan["Бөлме"])
+            return plan, (
+                f"{reason} Сұранысыңыздағы бөлмелер жергілікті түрде танылып, "
+                f"{house_length:g} × {house_width:g} м үйге орналастырылды: {names}."
+            )
+        fallback = create_default_plan(house_length, house_width)
+        return fallback, (
+            f"{reason} Сұраныстан бөлмелерді тану мүмкін болмады, сондықтан "
+            f"{house_length:g} × {house_width:g} м өлшеміне стандартты жоспар жасалды."
+        )
 
     if api_key:
         try:
             ai_plan = generate_ai_rooms(
-                prompt, api_key, house_length, house_width, footprint, notch_width, notch_height
+                prompt, api_key, house_length, house_width
             )
-            return ai_plan, "Gemini үй жоспарын көрсетілген өлшемдерге сай жасады."
+            message = "Claude үй жоспарын көрсетілген өлшемдерге сай жасады."
+            added = ai_plan.attrs.get("added_rooms") or []
+            if added:
+                message += (
+                    " Сұраныста аталған, бірақ жауапта жоқ бөлмелер қосылды: "
+                    + ", ".join(added) + "."
+                )
+            return ai_plan, message
         except Exception as error:
-            # Пайдаланушы нақты талап бергенде, оны елемейтін стандартты
-            # шаблонды көрсетуге болмайды: қатені ашық хабарлаймыз.
-            raise ValueError(
-                "Сұранысқа сай архитектуралық жоспар жасалмады. "
-                "Бұрынғы жоспар сақталды. Себебі: "
-                f"{type(error).__name__}: {error}"
-            )
+            error_text = f"{type(error).__name__}: {error}"
+            try:
+                return local_plan(
+                    f"Claude жоспар жасай алмады (қате: {error_text})."
+                )
+            except Exception as fallback_error:
+                raise ValueError(
+                    f"Claude қатесі: {error_text}. "
+                    f"Автоматты жоспар да жасалмады: {fallback_error}"
+                )
 
-    raise ValueError(
-        "GEMINI_API_KEY табылмады. Пайдаланушының жеке сұранысын AI-сіз "
-        "дұрыс орындау мүмкін емес. Streamlit Secrets ішіне GEMINI_API_KEY енгізіңіз."
+    return local_plan(
+        "ANTHROPIC_API_KEY табылмады, Claude қолданылмады."
     )
 
 
@@ -1561,27 +1155,85 @@ def opening_geometry(room, opening):
 
 
 # =====================================================
+# 7. СҰРАНЫСТАҒЫ БӨЛМЕЛЕРДІ САҚТАУ ЖӘНЕ ҚАЙТАРУ
+# =====================================================
+
+def snapshot_requested(df):
+    """Жасалған жоспардағы бөлмелердің көшірмесін сұраныс тізімі ретінде сақтайды."""
+    df = clean_rooms(df)
+    return [
+        {"Бөлме": str(r["Бөлме"]), "Ұзындығы": float(r["Ұзындығы"]),
+         "Ені": float(r["Ені"]), "X": float(r["X"]), "Y": float(r["Y"])}
+        for _, r in df.iterrows()
+    ]
+
+
+def missing_requested_rooms(requested, rooms):
+    """Сұраныста бар, бірақ қазіргі жоспарда жоқ бөлмелер."""
+    names = {str(n).strip().lower() for n in rooms["Бөлме"]} if not rooms.empty else set()
+    return [r for r in requested if str(r["Бөлме"]).strip().lower() not in names]
+
+
+def restore_rooms(rooms, to_restore, house_length, house_width):
+    """Өшірілген бөлмелерді қайтарады. Ескі орны бос болса — сол жерге,
+    әйтпесе жоспар қайта орналастырылады. Қайтарылған бөлме 2D/3D-де көрінеді."""
+    L, W = float(house_length), float(house_width)
+    placed = clean_rooms(rooms)
+    relayout = False
+    for r in to_restore:
+        length, width = float(r["Ұзындығы"]), float(r["Ені"])
+        x, y = float(r.get("X", 0.0)), float(r.get("Y", 0.0))
+        row = {"Бөлме": str(r["Бөлме"]), "Ұзындығы": length, "Ені": width,
+               "X": x, "Y": y}
+        if not relayout:
+            fits = (x >= 0 and y >= 0 and x + length <= L + 0.001
+                    and y + width <= W + 0.001)
+            candidate = pd.concat([placed, pd.DataFrame([row])], ignore_index=True)
+            if fits and not check_collisions(candidate):
+                placed = candidate
+                continue
+            relayout = True
+        row["X"], row["Y"] = 0.0, 0.0
+        placed = pd.concat([placed, pd.DataFrame([row])], ignore_index=True)
+    if relayout:
+        placed = auto_repair_rooms(placed, L, W)
+    return clean_rooms(placed), relayout
+
+
+def safe_openings(openings, rooms):
+    """Бөлмелер қайта орналасқанда қабырғаға сыймай қалған есік/терезені ғана алып тастайды."""
+    if openings is None or openings.empty:
+        return pd.DataFrame(columns=OPENING_COLUMNS)
+    keep = []
+    for i in range(len(openings)):
+        try:
+            clean_openings(openings.iloc[[i]], rooms)
+            keep.append(i)
+        except Exception:
+            pass
+    if not keep:
+        return pd.DataFrame(columns=OPENING_COLUMNS)
+    return clean_openings(openings.iloc[keep], rooms)
+
+
+# =====================================================
 # 9. 2D ЖОСПАР СЫЗУ
 # =====================================================
 
-def create_2d_plot(rooms, openings, house_length=None, house_width=None,
-                   external_wall_thickness=0.30, internal_wall_thickness=0.12, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
+def create_2d_plot(rooms, openings, house_length=None, house_width=None):
     room_max_x, room_max_y = get_house_size(rooms)
     max_x = float(house_length) if house_length is not None else room_max_x
     max_y = float(house_width) if house_width is not None else room_max_y
 
     fig, ax = plt.subplots(figsize=(14, 8))
-    # Метрмен берілген қалыңдықты Matplotlib point өлшеміне жуықтап аударамыз.
-    # Бұл — 2D көріністегі визуализация; нақты өлшем DXF қабаттарына да беріледі.
-    scale_pt = 72.0 * 14.0 / max(max_x, 1.0)
-    internal_lw = max(1.2, float(internal_wall_thickness) * scale_pt)
-    external_lw = max(2.0, float(external_wall_thickness) * scale_pt)
 
     # Үйдің сыртқы шекарасы
     if house_length is not None and house_width is not None:
-        outer = Polygon(get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height),
-                        closed=True, linewidth=external_lw, edgecolor="#263238",
-                        facecolor="none", linestyle="-", zorder=10)
+        outer = patches.Rectangle(
+            (0, 0), float(house_length), float(house_width),
+            linewidth=3, edgecolor="#C62828", facecolor="none",
+            linestyle="--", zorder=10
+        )
         ax.add_patch(outer)
 
     for i, room in rooms.iterrows():
@@ -1594,8 +1246,8 @@ def create_2d_plot(rooms, openings, house_length=None, house_width=None,
             (x, y),
             length,
             width,
-            linewidth=internal_lw,
-            edgecolor="#263238",
+            linewidth=2,
+            edgecolor="black",
             facecolor=COLORS[i % len(COLORS)]
         )
 
@@ -1663,29 +1315,35 @@ def create_2d_plot(rooms, openings, house_length=None, house_width=None,
 # 10. 3D ЖОСПАР СЫЗУ
 # =====================================================
 
-def create_3d_plot(rooms, house_length=None, house_width=None,
-                   external_wall_thickness=0.30, internal_wall_thickness=0.12, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
+def create_3d_plot(rooms, house_length=None, house_width=None):
     fig = go.Figure()
     wall_height = 2.8
-    external_line_width = max(3, min(14, round(float(external_wall_thickness) * 24)))
-    internal_line_width = max(2, min(10, round(float(internal_wall_thickness) * 30)))
 
     # Үйдің сыртқы көлемдік шекарасы
     if house_length is not None and house_width is not None:
-        poly = get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height)
-        envelope_edges = []
-        for i, (x0, y0) in enumerate(poly):
-            x1, y1 = poly[(i + 1) % len(poly)]
-            envelope_edges.extend([((x0, y0, 0), (x1, y1, 0)),
-                                   ((x0, y0, wall_height), (x1, y1, wall_height)),
-                                   ((x0, y0, 0), (x0, y0, wall_height))])
+        x0, x1 = 0.0, float(house_length)
+        y0, y1 = 0.0, float(house_width)
+        envelope_edges = [
+            ((x0, y0, 0), (x1, y0, 0)),
+            ((x1, y0, 0), (x1, y1, 0)),
+            ((x1, y1, 0), (x0, y1, 0)),
+            ((x0, y1, 0), (x0, y0, 0)),
+            ((x0, y0, wall_height), (x1, y0, wall_height)),
+            ((x1, y0, wall_height), (x1, y1, wall_height)),
+            ((x1, y1, wall_height), (x0, y1, wall_height)),
+            ((x0, y1, wall_height), (x0, y0, wall_height)),
+            ((x0, y0, 0), (x0, y0, wall_height)),
+            ((x1, y0, 0), (x1, y0, wall_height)),
+            ((x1, y1, 0), (x1, y1, wall_height)),
+            ((x0, y1, 0), (x0, y1, wall_height)),
+        ]
         for point_a, point_b in envelope_edges:
             fig.add_trace(go.Scatter3d(
                 x=[point_a[0], point_b[0]],
                 y=[point_a[1], point_b[1]],
                 z=[point_a[2], point_b[2]],
                 mode="lines",
-                line=dict(color="#263238", width=external_line_width),
+                line=dict(color="#C62828", width=4, dash="dash"),
                 showlegend=False,
                 hoverinfo="skip"
             ))
@@ -1722,7 +1380,7 @@ def create_3d_plot(rooms, house_length=None, house_width=None,
                 y=[corners[a][1], corners[b][1]],
                 z=[corners[a][2], corners[b][2]],
                 mode="lines",
-                line=dict(color="#263238", width=internal_line_width),
+                line=dict(color="#263238", width=5),
                 showlegend=False,
                 hoverinfo="skip"
             ))
@@ -1749,39 +1407,14 @@ def create_3d_plot(rooms, house_length=None, house_width=None,
     )
 
     return fig# =====================================================
-# 11. ПАЙДАЛАНУШЫНЫҢ БАСТАПҚЫ ТАПСЫРМАСЫ
-# =====================================================
-
-st.divider()
-st.subheader("📝 1. Жобаланатын бөлмелерді өзіңіз енгізіңіз")
-st.caption(
-    "Бастапқы бөлмелер автоматты түрде берілмейді. Төмендегі кестеге өзіңізге қажет "
-    "бөлмелерді қосыңыз немесе оң жақтағы мәтін өрісінде еркін сипаттаңыз. "
-    "Бөлме өлшемін бос қалдырсаңыз, AI бөлменің қызметіне қарай ұсыныс жасайды."
-)
-
-requirements_editor = st.data_editor(
-    st.session_state.room_requirements,
-    num_rows="dynamic",
-    use_container_width=True,
-    key="room_requirements_editor",
-    column_config={
-        "Бөлме атауы": st.column_config.TextColumn("Бөлме атауы", required=True),
-        "Саны": st.column_config.NumberColumn("Саны", min_value=1, max_value=20, step=1),
-        "Қалаған ауданы (м²)": st.column_config.NumberColumn("Қалаған ауданы (м²)", min_value=0.0, max_value=500.0, step=0.5),
-        "Қосымша талап": st.column_config.TextColumn("Қосымша талап")
-    }
-)
-
-# =====================================================
-# 11. SIDEBAR — GEMINI БАПТАУЛАРЫ
+# 11. SIDEBAR — CLAUDE БАПТАУЛАРЫ
 # =====================================================
 
 st.sidebar.header("⚙️ Жоба параметрлері")
-st.sidebar.subheader("🤖 Gemini AI")
+st.sidebar.subheader("🤖 Claude AI")
 
 try:
-    api_key = st.secrets.get("GEMINI_API_KEY")
+    api_key = st.secrets.get("ANTHROPIC_API_KEY")
     if api_key:
         api_key = str(api_key).strip()
 except Exception:
@@ -1811,77 +1444,15 @@ with dim_col2:
 st.session_state.house_length = float(house_length)
 st.session_state.house_width = float(house_width)
 
-st.sidebar.subheader("📐 Үй контуры")
-footprint = st.sidebar.selectbox("Үй пішіні", ["Тікбұрышты", "L-тәрізді"], key="footprint_type")
-notch_width, notch_height = 0.0, 0.0
-if footprint == "L-тәрізді":
-    notch_c1, notch_c2 = st.sidebar.columns(2)
-    with notch_c1:
-        notch_width = st.number_input("L ойығының ені (м)", min_value=0.5, max_value=max(0.5, float(house_length)-0.5), value=min(3.0, max(0.5, float(house_length)/3)), step=0.5, key="notch_width")
-    with notch_c2:
-        notch_height = st.number_input("L ойығының тереңдігі (м)", min_value=0.5, max_value=max(0.5, float(house_width)-0.5), value=min(3.0, max(0.5, float(house_width)/3)), step=0.5, key="notch_height")
-    st.sidebar.caption("L ойығы сыртқы контурдың жоғарғы оң жақ бұрышынан алынады.")
-
-st.sidebar.subheader("🧱 Қабырға қалыңдығы")
-if "external_wall_thickness" not in st.session_state:
-    st.session_state.external_wall_thickness = 0.30
-if "internal_wall_thickness" not in st.session_state:
-    st.session_state.internal_wall_thickness = 0.12
-
-external_wall_thickness = st.sidebar.number_input(
-    "Сыртқы қабырға қалыңдығы (м)", min_value=0.10, max_value=0.80,
-    value=float(st.session_state.external_wall_thickness), step=0.01,
-    format="%.2f", key="external_wall_thickness_input",
-    help="Мысалы: 0.30 м = 300 мм"
-)
-internal_wall_thickness = st.sidebar.number_input(
-    "Ішкі қабырға қалыңдығы (м)", min_value=0.08, max_value=0.40,
-    value=float(st.session_state.internal_wall_thickness), step=0.01,
-    format="%.2f", key="internal_wall_thickness_input",
-    help="Мысалы: 0.12 м = 120 мм"
-)
-st.session_state.external_wall_thickness = float(external_wall_thickness)
-st.session_state.internal_wall_thickness = float(internal_wall_thickness)
-st.sidebar.caption(
-    f"Сыртқы: {external_wall_thickness*1000:.0f} мм · "
-    f"Ішкі: {internal_wall_thickness*1000:.0f} мм"
-)
-
 ai_prompt = st.sidebar.text_area(
-    "🤖 AI-ға архитектуралық тапсырма",
-    value="",
-    placeholder=(
-        "Мысалы: 150 м² бір қабатты үй. 2 жатын бөлме, қонақ бөлме, "
-        "ас үй, 2 дәретхана болсын. Кіреберіс орталық дәлізге қосылсын; "
-        "дәліз барлық бөлмелерге ыңғайлы жол ашсын. Ас үй қонақ бөлмеге жақын болсын..."
-    ),
-    height=170,
-    help="Бөлмелер саны, үй ішіндегі байланыс, кіреберіс бағыты, жарық, сақтау орны және өзге талаптарды еркін жазыңыз."
+    "Үйге қойылатын талаптар",
+    value="3 жатын бөлме, қонақ бөлме, ас үй, жуынатын бөлме және дәліз болсын.",
+    height=120
 )
-
-# Кестедегі бөлме талаптарын AI-ға түсінікті мәтінге айналдыру.
-requirement_lines = []
-for _, req in requirements_editor.iterrows():
-    room_name = str(req.get("Бөлме атауы", "")).strip()
-    if not room_name or room_name.lower() == "nan":
-        continue
-    count = req.get("Саны", 1)
-    area = req.get("Қалаған ауданы (м²)", None)
-    extra = str(req.get("Қосымша талап", "")).strip()
-    line = f"- {room_name}: саны {int(count) if pd.notna(count) else 1}"
-    if pd.notna(area) and float(area) > 0:
-        line += f", қалаған ауданы {float(area):g} м²"
-    if extra and extra.lower() != "nan":
-        line += f", қосымша талап: {extra}"
-    requirement_lines.append(line)
-
-combined_ai_prompt = ai_prompt.strip()
-if requirement_lines:
-    combined_ai_prompt += "\n\nПАЙДАЛАНУШЫ ЕНГІЗГЕН БӨЛМЕЛЕР ТІЗІМІ:\n" + "\n".join(requirement_lines)
 
 # Сұраныс мәтінінде нақты габарит болса, ол sidebar өлшемдерінен басым болады.
 request_length, request_width, dimensions_from_prompt = extract_house_dimensions(
-    combined_ai_prompt, house_length, house_width
+    ai_prompt, house_length, house_width
 )
 if dimensions_from_prompt:
     house_length, house_width = request_length, request_width
@@ -1896,13 +1467,11 @@ if st.sidebar.button(
 ):
     with st.spinner("Үй жоспары дайындалып жатыр..."):
         try:
-            if not combined_ai_prompt.strip():
-                raise ValueError("Алдымен бөлме кестесіне кемінде бір бөлме қосыңыз немесе AI тапсырмасы өрісіне талаптарыңызды жазыңыз.")
-            st.session_state.room_requirements = requirements_editor.copy()
             new_plan, message = generate_plan_with_fallback(
-                combined_ai_prompt, api_key, house_length, house_width, footprint, notch_width, notch_height
+                ai_prompt, api_key, house_length, house_width
             )
             st.session_state.rooms = new_plan
+            st.session_state.requested_rooms = snapshot_requested(new_plan)
             st.session_state.openings = pd.DataFrame(
                 columns=OPENING_COLUMNS
             )
@@ -1918,9 +1487,36 @@ if st.session_state.ai_message:
 
 
 # =====================================================
-# 12. AI-СІЗ ШАБЛОН ЖОСПАР ЖАСАУ АЛЫП ТАСТАЛДЫ
+# 12. CLAUDE-СІЗ АВТОМАТТЫ ЖОСПАР
 # =====================================================
-# Пайдаланушы нақты тапсырма енгізбесе, жүйе ойдан бөлмелер қоспайды.
+
+st.sidebar.subheader("🏠 Автоматты жоспар")
+st.sidebar.write(
+    "Claude істемесе де, жоғарыда енгізілген өлшемдермен жоспар жасалады."
+)
+
+if st.sidebar.button(
+    "🏠 Енгізілген өлшеммен жоспар жасау",
+    use_container_width=True
+):
+    try:
+        st.session_state.rooms = create_default_plan(
+            house_length, house_width
+        )
+        st.session_state.requested_rooms = snapshot_requested(
+            st.session_state.rooms
+        )
+        st.session_state.openings = pd.DataFrame(
+            columns=OPENING_COLUMNS
+        )
+        st.session_state.ai_message = (
+            f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
+        )
+        st.session_state.version += 1
+        st.rerun()
+    except Exception as error:
+        st.sidebar.error(f"Автоматты жоспар қатесі: {error}")
+
 
 # =====================================================
 # 13. БӨЛМЕ ӨЛШЕМДЕРІН ӨҢДЕУ
@@ -1930,12 +1526,9 @@ st.divider()
 st.subheader("📐 1. Бөлме өлшемдері мен координаталары")
 
 st.write(
-    "AI жоспар жасағаннан кейін бөлмелердің өлшемі мен координаталарын өңдеңіз. "
-    "Жоспар әлі жасалмаса, кесте бос тұрады; қажет болса осы жерден қолмен де бөлме қоса аласыз."
+    "Кестедегі ұзындық, ен, X және Y мәндерін өзгертіп, "
+    "«Бөлмелерді сақтау» батырмасын бас."
 )
-
-if st.session_state.rooms.empty:
-    st.info("Әзірге бөлмелер енгізілген жоқ. Бөлмелерді жоғарыдағы тапсырма кестесіне қосып, AI арқылы жоспар жасаңыз немесе төмендегі бос кестеге қолмен енгізіңіз.")
 
 edited_rooms = st.data_editor(
     st.session_state.rooms,
@@ -1989,15 +1582,79 @@ with save_col:
 
 with reset_col:
     if st.button(
-        "🗑️ Бөлмелерді тазарту",
+        "↩️ Бастапқы жоспарды қалпына келтіру",
         use_container_width=True
     ):
-        st.session_state.rooms = pd.DataFrame(columns=ROOM_COLUMNS)
-        st.session_state.room_requirements = pd.DataFrame(columns=ROOM_REQUIREMENT_COLUMNS)
-        st.session_state.openings = pd.DataFrame(columns=OPENING_COLUMNS)
-        st.session_state.ai_message = ""
+        st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
+        st.session_state.requested_rooms = snapshot_requested(
+            st.session_state.rooms
+        )
+        st.session_state.openings = pd.DataFrame(
+            columns=OPENING_COLUMNS
+        )
         st.session_state.version += 1
         st.rerun()
+
+# Сұраныстағы, бірақ жоспардан өшірілген бөлмелер жоғалмайды: осында тұрады.
+requested_snapshot = st.session_state.get("requested_rooms", [])
+missing_requested = missing_requested_rooms(
+    requested_snapshot, st.session_state.rooms
+)
+if requested_snapshot:
+    st.caption(
+        f"Сұраныс бойынша бөлме саны: {len(requested_snapshot)} · "
+        f"жоспарда: {len(requested_snapshot) - len(missing_requested)}"
+    )
+if missing_requested:
+    with st.expander(
+        f"📋 Сұраныста бар, бірақ жоспарда жоқ бөлмелер ({len(missing_requested)})",
+        expanded=True
+    ):
+        st.write(
+            "Бұл бөлмелер сұраныста сақталған. Қайтарсаңыз, олар 2D және 3D "
+            "жоспарда қайта пайда болады. Ескі орны бос болса, сол жерге қойылады; "
+            "әйтпесе жоспар қайта орналастырылады."
+        )
+
+        def _apply_restore(items):
+            try:
+                restored, relaid = restore_rooms(
+                    st.session_state.rooms, items, house_length, house_width
+                )
+                st.session_state.openings = safe_openings(
+                    st.session_state.openings, restored
+                )
+                st.session_state.rooms = restored
+                st.session_state.version += 1
+                return True
+            except Exception as restore_error:
+                st.error(f"Бөлмені қайтару қатесі: {restore_error}")
+                return False
+
+        for miss_i, miss in enumerate(missing_requested):
+            m1, m2, m3 = st.columns([3, 1.3, 1.3])
+            m1.write(
+                f"**{miss['Бөлме']}** — "
+                f"{float(miss['Ұзындығы']):.1f} × {float(miss['Ені']):.1f} м"
+            )
+            if m2.button("↩️ Қайтару", key=f"restore_room_{st.session_state.version}_{miss_i}"):
+                if _apply_restore([miss]):
+                    st.rerun()
+            if m3.button("🗑️ Сұраныстан алу", key=f"forget_room_{st.session_state.version}_{miss_i}"):
+                st.session_state.requested_rooms = [
+                    r for r in st.session_state.requested_rooms
+                    if str(r["Бөлме"]).strip().lower() != str(miss["Бөлме"]).strip().lower()
+                ]
+                st.session_state.version += 1
+                st.rerun()
+
+        if len(missing_requested) > 1 and st.button(
+            "↩️ Барлығын қайтару",
+            key=f"restore_all_{st.session_state.version}",
+            use_container_width=True
+        ):
+            if _apply_restore(missing_requested):
+                st.rerun()
 
 
 st.subheader("🖱️ 2D редактор — бөлмені тінтуірмен сүйреп жылжыту")
@@ -2058,14 +1715,19 @@ try:
         })
 
     initial_drawing = {"version": "4.4.0", "objects": drag_objects}
-    drag_result = st_canvas(
+    canvas_kwargs = dict(
         fill_color="rgba(0,0,0,0)", stroke_width=2,
         stroke_color="#263238", background_color="#FFFFFF",
         height=canvas_h, width=canvas_w,
         drawing_mode="transform", initial_drawing=initial_drawing,
-        display_toolbar=False, update_streamlit=True,
+        update_streamlit=True,
         key=f"room_drag_canvas_{st.session_state.version}"
     )
+    # Жаңа streamlit-drawable-canvas нұсқаларында display_toolbar параметрі жоқ:
+    # оны тек қолдау бар болса ғана береміз (ескі және жаңа нұсқамен жұмыс істейді).
+    if "display_toolbar" in inspect.signature(st_canvas).parameters:
+        canvas_kwargs["display_toolbar"] = False
+    drag_result = st_canvas(**canvas_kwargs)
     st.caption("Тек бөлменің орнын ауыстырыңыз. Бөлмені созу және бұру бұғатталған.")
 
     if st.button("💾 Сүйреп жылжытылған бөлмелерді сақтау", type="primary",
@@ -2101,6 +1763,13 @@ try:
             st.error(f"Жылжыту сақталмады: {drag_error}")
 except ImportError:
     st.warning("Тінтуірмен сүйреу модулі орнатылмаған. requirements.txt ішіне streamlit-drawable-canvas==0.9.3 қосыңыз.")
+except (TypeError, ValueError) as canvas_error:
+    # Жаңа streamlit-drawable-canvas нұсқасымен сәйкессіздік болса, бүкіл қолданба құламасын.
+    st.warning(
+        "Тінтуірмен сүйреу редакторы қосылмады (кітапхана нұсқасы сәйкес емес). "
+        "requirements.txt ішінде streamlit-drawable-canvas==0.9.3 деп көрсетіңіз. "
+        f"Қате: {canvas_error}. Бөлмені төмендегі X/Y өрістері арқылы жылжытуға болады."
+    )
 
 st.subheader("🖱️ Бөлмені қолмен жылжыту")
 st.caption("Бөлмені таңда да, X және Y координаталарын өзгерт. Бөлме мен оған бекітілген есік-терезелер бірге жылжиды.")
@@ -2481,9 +2150,7 @@ if outside_rooms or collisions:
             ". Үй өлшемін үлкейтіңіз немесе бөлмелер санын азайтыңыз."
         )
 
-if current_rooms.empty:
-    st.warning("Жоспар әлі жасалған жоқ. AI тапсырмасын енгізіп, «AI арқылы үй жобасын жасау» батырмасын басыңыз.")
-elif not outside_rooms and not collisions:
+if not outside_rooms and not collisions:
     st.success(
         f"Барлық бөлме {house_length:g} × {house_width:g} м үй шекарасының ішінде "
         "және бір-бірімен қабаттаспайды."
@@ -2491,19 +2158,11 @@ elif not outside_rooms and not collisions:
 # 18. DXF ФАЙЛЫН ДАЙЫНДАУ
 # =====================================================
 
-def create_dxf(rooms, openings, house_length=None, house_width=None,
-               external_wall_thickness=0.30, internal_wall_thickness=0.12, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
+def create_dxf(rooms, openings, house_length=None, house_width=None):
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
 
     doc.layers.new("ROOMS", dxfattribs={"color": 7})
-    # DXF қабаттарының plot lineweight мәні; нақты метрлік қалыңдық 2D/3D көрініске беріледі.
-    doc.layers.new("INTERNAL_WALLS", dxfattribs={
-        "color": 7, "lineweight": 50
-    })
-    doc.layers.new("EXTERNAL_WALLS", dxfattribs={
-        "color": 7, "lineweight": 70
-    })
     doc.layers.new("TEXT", dxfattribs={"color": 2})
     doc.layers.new("DOORS", dxfattribs={"color": 3})
     doc.layers.new("WINDOWS", dxfattribs={"color": 5})
@@ -2511,8 +2170,10 @@ def create_dxf(rooms, openings, house_length=None, house_width=None,
     # Үйдің сыртқы шекарасы
     if house_length is not None and house_width is not None:
         msp.add_lwpolyline(
-            get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height),
-            close=True, dxfattribs={"layer": "EXTERNAL_WALLS"}
+            [(0, 0), (house_length, 0), (house_length, house_width),
+             (0, house_width)],
+            close=True,
+            dxfattribs={"layer": "ROOMS"}
         )
 
     # Бөлмелер
@@ -2532,7 +2193,7 @@ def create_dxf(rooms, openings, house_length=None, house_width=None,
         msp.add_lwpolyline(
             points,
             close=True,
-            dxfattribs={"layer": "INTERNAL_WALLS"}
+            dxfattribs={"layer": "ROOMS"}
         )
 
         msp.add_text(
@@ -2606,11 +2267,6 @@ def create_dxf(rooms, openings, house_length=None, house_width=None,
 
 st.divider()
 st.subheader("🏗️ 4. Үй жобасының көрінісі")
-st.caption(
-    f"Қабырға қалыңдығы — сыртқы: {external_wall_thickness:.2f} м "
-    f"({external_wall_thickness*1000:.0f} мм), ішкі: "
-    f"{internal_wall_thickness:.2f} м ({internal_wall_thickness*1000:.0f} мм)"
-)
 
 # Деректерді қайта оқу
 current_rooms = clean_rooms(st.session_state.rooms)
@@ -2697,10 +2353,7 @@ with tab_2d:
         current_rooms,
         current_openings,
         house_length,
-        house_width,
-        external_wall_thickness,
-        internal_wall_thickness,
-        footprint, notch_width, notch_height
+        house_width
     )
 
     st.pyplot(
@@ -2712,15 +2365,11 @@ with tab_2d:
 
 with tab_3d:
     st.info(
-        "3D көрініс бір қабатты үйдің бөлме көлемдерін көрсетеді. "
-        "Есік пен терезелердің толық 3D ашылуы келесі модульде енгізіледі."
+        "3D көріністе бөлмелердің қабырғалары көрсетіледі. "
+        "Есік пен терезелер әзірге 3D модельге енгізілмеген."
     )
 
-    fig_3d = create_3d_plot(
-        current_rooms, house_length, house_width,
-        external_wall_thickness, internal_wall_thickness,
-        footprint, notch_width, notch_height
-    )
+    fig_3d = create_3d_plot(current_rooms, house_length, house_width)
 
     st.plotly_chart(
         fig_3d,
@@ -2775,10 +2424,7 @@ fig_export = create_2d_plot(
     current_rooms,
     current_openings,
     house_length,
-    house_width,
-    external_wall_thickness,
-    internal_wall_thickness,
-    footprint, notch_width, notch_height
+    house_width
 )
 
 # PNG
@@ -2809,10 +2455,7 @@ dxf_data = create_dxf(
     current_rooms,
     current_openings,
     house_length,
-    house_width,
-    external_wall_thickness,
-    internal_wall_thickness,
-    footprint, notch_width, notch_height
+    house_width
 )
 
 d1, d2, d3 = st.columns(3)
@@ -2855,7 +2498,7 @@ st.divider()
 
 st.markdown(
     """
-    **PlanAI — бір қабатты үйдің архитектуралық жоспарлау прототипі.**
+    **PlanAI — үй жобалаудың бастапқы прототипі.**
 
     - Үйдің ұзындығы мен ені пайдаланушы тарапынан енгізіледі.
     - Бөлме өлшемдері метрмен беріледі.
