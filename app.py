@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from matplotlib.patches import Polygon
 from matplotlib.patches import Arc
 import plotly.graph_objects as go
 import ezdxf
@@ -25,7 +26,7 @@ st.set_page_config(
 )
 
 st.title("🏠 PlanAI — AI үй жобалау")
-st.caption("Үй өлшемін, сыртқы және ішкі қабырға қалыңдығын енгізіңіз; AI жоспарын жасаңыз, бөлмелерді өңдеңіз және экспорттаңыз")
+st.caption("Бір қабатты тікбұрышты немесе L-тәрізді үйдің бастапқы архитектуралық жоспарын жасаңыз, өңдеңіз және экспорттаңыз")
 
 
 # =====================================================
@@ -655,7 +656,62 @@ def find_unallocated_rectangles(plan, house_length, house_width):
     return [tuple(r) for r in merged if (r[1]-r[0])*(r[3]-r[2]) > 0.05]
 
 
-def generate_ai_rooms(prompt, api_key, house_length, house_width):
+def get_footprint_polygon(house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
+    """Бір қабатты үйдің сыртқы контуры: тікбұрыш немесе жоғарғы оң жақ ойығы бар L-пішін."""
+    L, W = float(house_length), float(house_width)
+    if footprint != "L-тәрізді":
+        return [(0.0, 0.0), (L, 0.0), (L, W), (0.0, W)]
+    nw = min(max(float(notch_width), 0.5), L - 0.5)
+    nh = min(max(float(notch_height), 0.5), W - 0.5)
+    return [(0.0, 0.0), (L, 0.0), (L, W - nh), (L - nw, W - nh),
+            (L - nw, W), (0.0, W)]
+
+
+def room_fits_footprint(room, polygon):
+    """Тікбұрышты бөлменің толықтай ортогональ үй контурының ішінде қалуын тексереді."""
+    x, y = float(room["X"]), float(room["Y"])
+    a, b = float(room["Ұзындығы"]), float(room["Ені"])
+    # L-пішіннің рұқсат етілмеген ойығы жоғарғы оң жақта орналасады.
+    if len(polygon) == 4:
+        return x >= -1e-6 and y >= -1e-6 and x+a <= polygon[1][0]+1e-6 and y+b <= polygon[2][1]+1e-6
+    L, W = polygon[1][0], polygon[4][1]
+    notch_x, notch_y = polygon[3][0], polygon[2][1]
+    if x < -1e-6 or y < -1e-6 or x+a > L+1e-6 or y+b > W+1e-6:
+        return False
+    # Бөлме ойықпен аудан бойынша қиылыспауы тиіс.
+    ix = min(x+a, L) - max(x, notch_x)
+    iy = min(y+b, W) - max(y, notch_y)
+    return not (ix > 1e-6 and iy > 1e-6)
+
+
+def validate_architectural_plan(plan, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
+    """Негізгі геометриялық және функционалдық тексерістер."""
+    plan = clean_rooms(plan)
+    polygon = get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height)
+    errors = []
+    for _, room in plan.iterrows():
+        if not room_fits_footprint(room, polygon):
+            errors.append(f"{room['Бөлме']} бөлмесі үйдің сыртқы контурына сыймайды")
+    collisions = check_collisions(plan)
+    if collisions:
+        errors.append("Қабаттасу: " + ", ".join(collisions))
+    for _, room in plan.iterrows():
+        n = str(room["Бөлме"]).lower(); a=float(room["Ұзындығы"]); b=float(room["Ені"]); area=a*b
+        if "дәліз" in n and min(a,b) < 1.1:
+            errors.append(f"{room['Бөлме']}: дәліздің таза ені 1.1 м-ден аз")
+        if any(k in n for k in ["дәретхана", "туалет", "wc"]) and not any(k in n for k in ["ванна", "жуын", "душ", "санузел"]):
+            if min(a,b) < 1.1 or area < 1.8: errors.append(f"{room['Бөлме']}: жеке дәретхана өлшемі тым кішкентай")
+        if any(k in n for k in ["санузел", "жуынатын", "ванна", "душ"]):
+            if min(a,b) < 1.5 or area < 3.2: errors.append(f"{room['Бөлме']}: жуынатын бөлме өлшемі тым кішкентай")
+        if "жатын" in n and (min(a,b) < 2.7 or area < 9.0): errors.append(f"{room['Бөлме']}: жатын бөлме кемінде 9 м² және ені 2.7 м болуы керек")
+        if "ас үй" in n or "асүй" in n:
+            if min(a,b) < 2.4 or area < 7.2: errors.append(f"{room['Бөлме']}: асүй кемінде шамамен 7.2 м² болуы керек")
+    if errors:
+        raise ValueError("; ".join(errors))
+    return plan
+
+
+def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
     """Gemini сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
     model_name = "gemini-3.5-flash-lite"
     try:
@@ -686,8 +742,9 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 ҮЙДІҢ СЫРТҚЫ ГАБАРИТІ:
 Ұзындығы: {float(house_length):g} м
 Ені: {float(house_width):g} м
-Жалпы ауданы: {float(house_length) * float(house_width):.2f} м²
-Бұл габариттер — міндетті шектеу. Ешбір бөлме сыртқа шықпасын.
+Жалпы ауданы (сыртқы тікбұрыш): {float(house_length) * float(house_width):.2f} м²
+Сыртқы контур: {footprint}. L-тәрізді болса, жоғарғы оң жақ ойығы {notch_width:.2f} × {notch_height:.2f} м.
+Бұл габариттер — міндетті шектеу. Ешбір бөлме сыртқа шықпасын және L-контурдың ойығына түспесін.
 
 ПАЙДАЛАНУШЫНЫҢ ТАПСЫРМАСЫ:
 {user_request}
@@ -762,7 +819,9 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
      қоғамдық аймақ (қонақ бөлме + ас үй), жеке аймақ (жатын бөлмелер),
      санитарлық аймақ. Бір қатардағы бөлмелер бір-біріне жанасып орналасуы
      мүмкін болатындай рет бер. Ретті кездейсоқ жасама.
-7. Тек JSON қайтар. JSON-нан тыс түсініктеме қоспа.
+7. ЕСІК ЖӘНЕ БАЙЛАНЫС: әр бөлме үшін "connects_to" массивін қай бөлмелермен есік арқылы жалғасатынын көрсетіп қайтар. "entry_wall" сыртқы есік қай бөлменің қай қабырғасында екенін көрсетсін. Бөлмелердің жай жанасуы есік бар дегенді білдірмейді.
+8. Жоспарды торға қатарлап тізбе. Дәліз орталық тарату өзегі болсын; қоғамдық аймақ (қонақ бөлме/асүй) және жеке аймақ (жатын бөлмелер) логикалық бөлек орналассын. Әр бөлме өлшемін функциясына сай сақта.
+9. Тек JSON қайтар. JSON-нан тыс түсініктеме қоспа.
 
 МІНДЕТТІ JSON ПІШІМІ:
 {{
@@ -852,16 +911,8 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
             if plan.empty:
                 raise ValueError("Gemini бос бөлме жоспарын жасады.")
 
-            # Шекара және қабаттасу.
-            for _, room in plan.iterrows():
-                if (room["X"] + room["Ұзындығы"] > house_length + 0.001 or
-                    room["Y"] + room["Ені"] > house_width + 0.001):
-                    raise ValueError(
-                        f"«{room['Бөлме']}» бөлмесі үйдің сыртқы шекарасынан шығып кетті."
-                    )
-            collisions = check_collisions(plan)
-            if collisions:
-                raise ValueError("Бөлмелер қабаттасады: " + ", ".join(collisions))
+            # Сыртқы контур мен қабаттасуды нақты архитектуралық ядро тексереді.
+            validate_architectural_plan(plan, house_length, house_width, footprint, notch_width, notch_height)
 
             # Әр функцияға сай ең төменгі өлшемдер.
             for _, room in plan.iterrows():
@@ -894,30 +945,10 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
             utilization = used_area / house_area if house_area else 0.0
             plan.attrs["utilization"] = utilization
             plan.attrs["unallocated_area"] = max(0.0, house_area - used_area)
-            plan = add_connected_hall_space(plan, house_length, house_width)
-
-            # Бос аумақты нақты геометрия бойынша тексеру. Үй ішіндегі үлкен
-            # бөлінбеген аймақ жоспарды қабылдатпай, Gemini-ге нақты координатпен
-            # қайта жоспарлау қатесін береді.
+            # Қалған аудан автоматты түрде ойдан шығарылған бөлмемен толтырылмайды.
+            # Оның орнына нақты бос аймақтар есептеліп, пайдаланушыға диагностикаланады.
             free_rects = find_unallocated_rectangles(plan, house_length, house_width)
-            house_area = float(house_length) * float(house_width)
-            free_limit = max(4.0, house_area * 0.04)
-            large_gaps = [r for r in free_rects if (r[1]-r[0])*(r[3]-r[2]) > free_limit]
-            if large_gaps:
-                gap_text = "; ".join(
-                    f"X={x0:.1f}–{x1:.1f}, Y={y0:.1f}–{y1:.1f} м "
-                    f"({(x1-x0)*(y1-y0):.1f} м²)"
-                    for x0, x1, y0, y1 in sorted(
-                        large_gaps,
-                        key=lambda r: (r[1]-r[0])*(r[3]-r[2]),
-                        reverse=True
-                    )[:5]
-                )
-                raise ValueError(
-                    f"Үй ішінде {len(large_gaps)} үлкен бөлінбеген бос аймақ бар: "
-                    f"{gap_text}. Осы координаталарды функционалды кеңістікке "
-                    "айналдыр немесе бөлмелердің орналасуын қайта құр."
-                )
+            plan.attrs["unallocated_area"] = sum((r[1]-r[0])*(r[3]-r[2]) for r in free_rects)
 
             # Пайдаланушы нақты сан көрсеткен негізгі бөлмелерді Gemini түсіріп
             # қалдырмағанын тексеру.
@@ -1022,13 +1053,13 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
         + str(last_error)
     )
 
-def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
+def generate_plan_with_fallback(prompt, api_key, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
     """Gemini қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
 
     if api_key:
         try:
             ai_plan = generate_ai_rooms(
-                prompt, api_key, house_length, house_width
+                prompt, api_key, house_length, house_width, footprint, notch_width, notch_height
             )
             return ai_plan, "Gemini үй жоспарын көрсетілген өлшемдерге сай жасады."
         except Exception as error:
@@ -1159,7 +1190,7 @@ def opening_geometry(room, opening):
 # =====================================================
 
 def create_2d_plot(rooms, openings, house_length=None, house_width=None,
-                   external_wall_thickness=0.30, internal_wall_thickness=0.12):
+                   external_wall_thickness=0.30, internal_wall_thickness=0.12, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
     room_max_x, room_max_y = get_house_size(rooms)
     max_x = float(house_length) if house_length is not None else room_max_x
     max_y = float(house_width) if house_width is not None else room_max_y
@@ -1173,11 +1204,9 @@ def create_2d_plot(rooms, openings, house_length=None, house_width=None,
 
     # Үйдің сыртқы шекарасы
     if house_length is not None and house_width is not None:
-        outer = patches.Rectangle(
-            (0, 0), float(house_length), float(house_width),
-            linewidth=external_lw, edgecolor="#263238", facecolor="none",
-            linestyle="-", zorder=10
-        )
+        outer = Polygon(get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height),
+                        closed=True, linewidth=external_lw, edgecolor="#263238",
+                        facecolor="none", linestyle="-", zorder=10)
         ax.add_patch(outer)
 
     for i, room in rooms.iterrows():
@@ -1260,7 +1289,7 @@ def create_2d_plot(rooms, openings, house_length=None, house_width=None,
 # =====================================================
 
 def create_3d_plot(rooms, house_length=None, house_width=None,
-                   external_wall_thickness=0.30, internal_wall_thickness=0.12):
+                   external_wall_thickness=0.30, internal_wall_thickness=0.12, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
     fig = go.Figure()
     wall_height = 2.8
     external_line_width = max(3, min(14, round(float(external_wall_thickness) * 24)))
@@ -1268,22 +1297,13 @@ def create_3d_plot(rooms, house_length=None, house_width=None,
 
     # Үйдің сыртқы көлемдік шекарасы
     if house_length is not None and house_width is not None:
-        x0, x1 = 0.0, float(house_length)
-        y0, y1 = 0.0, float(house_width)
-        envelope_edges = [
-            ((x0, y0, 0), (x1, y0, 0)),
-            ((x1, y0, 0), (x1, y1, 0)),
-            ((x1, y1, 0), (x0, y1, 0)),
-            ((x0, y1, 0), (x0, y0, 0)),
-            ((x0, y0, wall_height), (x1, y0, wall_height)),
-            ((x1, y0, wall_height), (x1, y1, wall_height)),
-            ((x1, y1, wall_height), (x0, y1, wall_height)),
-            ((x0, y1, wall_height), (x0, y0, wall_height)),
-            ((x0, y0, 0), (x0, y0, wall_height)),
-            ((x1, y0, 0), (x1, y0, wall_height)),
-            ((x1, y1, 0), (x1, y1, wall_height)),
-            ((x0, y1, 0), (x0, y1, wall_height)),
-        ]
+        poly = get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height)
+        envelope_edges = []
+        for i, (x0, y0) in enumerate(poly):
+            x1, y1 = poly[(i + 1) % len(poly)]
+            envelope_edges.extend([((x0, y0, 0), (x1, y1, 0)),
+                                   ((x0, y0, wall_height), (x1, y1, wall_height)),
+                                   ((x0, y0, 0), (x0, y0, wall_height))])
         for point_a, point_b in envelope_edges:
             fig.add_trace(go.Scatter3d(
                 x=[point_a[0], point_b[0]],
@@ -1391,6 +1411,17 @@ with dim_col2:
 st.session_state.house_length = float(house_length)
 st.session_state.house_width = float(house_width)
 
+st.sidebar.subheader("📐 Үй контуры")
+footprint = st.sidebar.selectbox("Үй пішіні", ["Тікбұрышты", "L-тәрізді"], key="footprint_type")
+notch_width, notch_height = 0.0, 0.0
+if footprint == "L-тәрізді":
+    notch_c1, notch_c2 = st.sidebar.columns(2)
+    with notch_c1:
+        notch_width = st.number_input("L ойығының ені (м)", min_value=0.5, max_value=max(0.5, float(house_length)-0.5), value=min(3.0, max(0.5, float(house_length)/3)), step=0.5, key="notch_width")
+    with notch_c2:
+        notch_height = st.number_input("L ойығының тереңдігі (м)", min_value=0.5, max_value=max(0.5, float(house_width)-0.5), value=min(3.0, max(0.5, float(house_width)/3)), step=0.5, key="notch_height")
+    st.sidebar.caption("L ойығы сыртқы контурдың жоғарғы оң жақ бұрышынан алынады.")
+
 st.sidebar.subheader("🧱 Қабырға қалыңдығы")
 if "external_wall_thickness" not in st.session_state:
     st.session_state.external_wall_thickness = 0.30
@@ -1440,7 +1471,7 @@ if st.sidebar.button(
     with st.spinner("Үй жоспары дайындалып жатыр..."):
         try:
             new_plan, message = generate_plan_with_fallback(
-                ai_prompt, api_key, house_length, house_width
+                ai_prompt, api_key, house_length, house_width, footprint, notch_width, notch_height
             )
             st.session_state.rooms = new_plan
             st.session_state.openings = pd.DataFrame(
@@ -2051,7 +2082,7 @@ if not outside_rooms and not collisions:
 # =====================================================
 
 def create_dxf(rooms, openings, house_length=None, house_width=None,
-               external_wall_thickness=0.30, internal_wall_thickness=0.12):
+               external_wall_thickness=0.30, internal_wall_thickness=0.12, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
 
@@ -2070,10 +2101,8 @@ def create_dxf(rooms, openings, house_length=None, house_width=None,
     # Үйдің сыртқы шекарасы
     if house_length is not None and house_width is not None:
         msp.add_lwpolyline(
-            [(0, 0), (house_length, 0), (house_length, house_width),
-             (0, house_width)],
-            close=True,
-            dxfattribs={"layer": "EXTERNAL_WALLS"}
+            get_footprint_polygon(house_length, house_width, footprint, notch_width, notch_height),
+            close=True, dxfattribs={"layer": "EXTERNAL_WALLS"}
         )
 
     # Бөлмелер
@@ -2260,7 +2289,8 @@ with tab_2d:
         house_length,
         house_width,
         external_wall_thickness,
-        internal_wall_thickness
+        internal_wall_thickness,
+        footprint, notch_width, notch_height
     )
 
     st.pyplot(
@@ -2272,13 +2302,14 @@ with tab_2d:
 
 with tab_3d:
     st.info(
-        "3D көріністе бөлмелердің қабырғалары көрсетіледі. "
-        "Есік пен терезелер әзірге 3D модельге енгізілмеген."
+        "3D көрініс бір қабатты үйдің бөлме көлемдерін көрсетеді. "
+        "Есік пен терезелердің толық 3D ашылуы келесі модульде енгізіледі."
     )
 
     fig_3d = create_3d_plot(
         current_rooms, house_length, house_width,
-        external_wall_thickness, internal_wall_thickness
+        external_wall_thickness, internal_wall_thickness,
+        footprint, notch_width, notch_height
     )
 
     st.plotly_chart(
@@ -2336,7 +2367,8 @@ fig_export = create_2d_plot(
     house_length,
     house_width,
     external_wall_thickness,
-    internal_wall_thickness
+    internal_wall_thickness,
+    footprint, notch_width, notch_height
 )
 
 # PNG
@@ -2369,7 +2401,8 @@ dxf_data = create_dxf(
     house_length,
     house_width,
     external_wall_thickness,
-    internal_wall_thickness
+    internal_wall_thickness,
+    footprint, notch_width, notch_height
 )
 
 d1, d2, d3 = st.columns(3)
@@ -2412,7 +2445,7 @@ st.divider()
 
 st.markdown(
     """
-    **PlanAI — үй жобалаудың бастапқы прототипі.**
+    **PlanAI — бір қабатты үйдің архитектуралық жоспарлау прототипі.**
 
     - Үйдің ұзындығы мен ені пайдаланушы тарапынан енгізіледі.
     - Бөлме өлшемдері метрмен беріледі.
