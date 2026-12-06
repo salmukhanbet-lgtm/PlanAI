@@ -614,6 +614,47 @@ def extract_house_dimensions(prompt, default_length, default_width):
     return float(default_length), float(default_width), False
 
 
+def find_unallocated_rectangles(plan, house_length, house_width):
+    """Үй контуры ішіндегі бөлмелерге бөлінбеген тікбұрыштарды табады."""
+    L, W = float(house_length), float(house_width)
+    xs = sorted(set([0.0, L] + [float(v) for v in plan["X"]] +
+                    [float(v) for v in (plan["X"] + plan["Ұзындығы"])]))
+    ys = sorted(set([0.0, W] + [float(v) for v in plan["Y"]] +
+                    [float(v) for v in (plan["Y"] + plan["Ені"])]))
+    strips = []
+    for yi in range(len(ys) - 1):
+        y0, y1 = ys[yi], ys[yi + 1]
+        run = None
+        for xi in range(len(xs) - 1):
+            x0, x1 = xs[xi], xs[xi + 1]
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            occupied = any(
+                float(r["X"]) - 1e-8 <= cx <= float(r["X"] + r["Ұзындығы"]) + 1e-8
+                and float(r["Y"]) - 1e-8 <= cy <= float(r["Y"] + r["Ені"]) + 1e-8
+                for _, r in plan.iterrows()
+            )
+            if not occupied and run is None:
+                run = [x0, x1, y0, y1]
+            elif not occupied:
+                run[1] = x1
+            elif run is not None:
+                strips.append(tuple(run)); run = None
+        if run is not None:
+            strips.append(tuple(run))
+
+    merged = []
+    for rect in strips:
+        match = next((i for i, old in enumerate(merged)
+                      if abs(old[0]-rect[0]) < 1e-7 and
+                         abs(old[1]-rect[1]) < 1e-7 and
+                         abs(old[3]-rect[2]) < 1e-7), None)
+        if match is None:
+            merged.append(list(rect))
+        else:
+            merged[match][3] = rect[3]
+    return [tuple(r) for r in merged if (r[1]-r[0])*(r[3]-r[2]) > 0.05]
+
+
 def generate_ai_rooms(prompt, api_key, house_length, house_width):
     """Gemini сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
     model_name = "gemini-3.5-flash-lite"
@@ -753,8 +794,10 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 - Бөлмелердің өлшемдерін бірдей қылма; функциясына сай нақтыла.
 - Бөлмелерді үйдің габаритіне логикалық таратып орналастыр, бірақ аудан пайызын
   толтыру үшін бөлмелерді созба және ойдан қойма/дәліз қоспа.
-- Нақты бос кеңістік қалса, оны notes ішінде м² түрінде көрсет; оны автоматты
-  түрде жеке бөлме деп атауға болмайды.
+- Үй контурының ішінде пайдаланылмай қалған ірі бос тікбұрыш қалдырма.
+  Әрбір бос аймақты нақты функциямен шеш: негізгі дәліз/холлға қос,
+  немесе пайдаланушы сұранысына сай қойма/техникалық бөлме ретінде жоспарла.
+  Бөлмені аудан пайызын толтыру үшін үлкейтпе және бөлмелерді қабаттастырма.
 - Дәліз кіреберіспен және негізгі бөлмелерге апаратын жолдармен жанассын.
 - Координаталарды нақты қайта есепте. Бұрынғы қате координаталарды көшірме.
 """
@@ -852,6 +895,29 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
             plan.attrs["utilization"] = utilization
             plan.attrs["unallocated_area"] = max(0.0, house_area - used_area)
             plan = add_connected_hall_space(plan, house_length, house_width)
+
+            # Бос аумақты нақты геометрия бойынша тексеру. Үй ішіндегі үлкен
+            # бөлінбеген аймақ жоспарды қабылдатпай, Gemini-ге нақты координатпен
+            # қайта жоспарлау қатесін береді.
+            free_rects = find_unallocated_rectangles(plan, house_length, house_width)
+            house_area = float(house_length) * float(house_width)
+            free_limit = max(4.0, house_area * 0.04)
+            large_gaps = [r for r in free_rects if (r[1]-r[0])*(r[3]-r[2]) > free_limit]
+            if large_gaps:
+                gap_text = "; ".join(
+                    f"X={x0:.1f}–{x1:.1f}, Y={y0:.1f}–{y1:.1f} м "
+                    f"({(x1-x0)*(y1-y0):.1f} м²)"
+                    for x0, x1, y0, y1 in sorted(
+                        large_gaps,
+                        key=lambda r: (r[1]-r[0])*(r[3]-r[2]),
+                        reverse=True
+                    )[:5]
+                )
+                raise ValueError(
+                    f"Үй ішінде {len(large_gaps)} үлкен бөлінбеген бос аймақ бар: "
+                    f"{gap_text}. Осы координаталарды функционалды кеңістікке "
+                    "айналдыр немесе бөлмелердің орналасуын қайта құр."
+                )
 
             # Пайдаланушы нақты сан көрсеткен негізгі бөлмелерді Gemini түсіріп
             # қалдырмағанын тексеру.
