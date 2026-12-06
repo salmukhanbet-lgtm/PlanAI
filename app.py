@@ -1118,64 +1118,89 @@ with reset_col:
 
 
 st.subheader("🖱️ 2D редактор — бөлмені тінтуірмен сүйреп жылжыту")
-st.caption("Бөлменің ішінен ұстап, тінтуірмен жаңа орынға сүйреңіз. Өлшемі өзгермейді. Сақтағанда сыртқы шекара мен қабаттасу тексеріледі.")
+st.caption("Бөлменің ортасынан ұстап сүйреңіз. Өлшемі мен бағыты өзгермейді. Сақтағанда үй шекарасы және қабаттасу тексеріледі.")
 
 try:
-    from PIL import Image
-    drag_rooms = clean_rooms(st.session_state.rooms)
-    canvas_w, canvas_h = 1100, 650
-    pad_x, pad_y = 55, 45
-    px_per_m = min((canvas_w - 2 * pad_x) / max(float(house_length), 0.1),
-                   (canvas_h - 2 * pad_y) / max(float(house_width), 0.1))
-    plan_w, plan_h = float(house_length) * px_per_m, float(house_width) * px_per_m
-    offset_x, offset_y = (canvas_w - plan_w) / 2, (canvas_h - plan_h) / 2
-    drag_colors = ["#D8EAF5", "#FCE4D6", "#E2F0D9", "#FFF2CC", "#E4DFEC", "#DDEBF7", "#F4CCCC", "#D9EAD3", "#FCE5CD"]
+    drag_rooms = clean_rooms(st.session_state.rooms).reset_index(drop=True)
+    # Canvas өлшемі ықшам әрі пропорциясы үй өлшеміне сай.
+    canvas_w, canvas_h = 950, 600
+    pad_x, pad_y = 35, 35
+    px_per_m = min(
+        (canvas_w - 2 * pad_x) / max(float(house_length), 0.1),
+        (canvas_h - 2 * pad_y) / max(float(house_width), 0.1)
+    )
+    plan_w = float(house_length) * px_per_m
+    plan_h = float(house_width) * px_per_m
+    offset_x = (canvas_w - plan_w) / 2
+    offset_y = (canvas_h - plan_h) / 2
+    drag_colors = ["#D8EAF5", "#FCE4D6", "#E2F0D9", "#FFF2CC", "#E4DFEC",
+                   "#DDEBF7", "#F4CCCC", "#D9EAD3", "#FCE5CD"]
     drag_objects = []
+    room_pixel_sizes = []
+
     for room_i, room in drag_rooms.iterrows():
-        rx = offset_x + float(room["X"]) * px_per_m
-        ry = canvas_h - offset_y - (float(room["Y"]) + float(room["Ені"])) * px_per_m
-        rw, rh = float(room["Ұзындығы"]) * px_per_m, float(room["Ені"]) * px_per_m
+        rw = float(room["Ұзындығы"]) * px_per_m
+        rh = float(room["Ені"]) * px_per_m
+        cx = offset_x + (float(room["X"]) + float(room["Ұзындығы"]) / 2) * px_per_m
+        cy = canvas_h - offset_y - (float(room["Y"]) + float(room["Ені"]) / 2) * px_per_m
+        room_pixel_sizes.append((rw, rh))
+        # Fabric Group координаталары орталыққа негізделген: ішкі объектілер
+        # топ ортасына қатысты теріс/оң координаталармен беріледі.
         drag_objects.append({
-            "type": "group", "left": rx, "top": ry, "width": rw, "height": rh,
-            "scaleX": 1, "scaleY": 1, "angle": 0, "originX": "left", "originY": "top",
-            "hasControls": False, "hasBorders": True, "lockScalingX": True,
-            "lockScalingY": True, "lockRotation": True, "subTargetCheck": False,
+            "type": "group",
+            "left": cx, "top": cy, "width": rw, "height": rh,
+            "originX": "center", "originY": "center",
+            "scaleX": 1, "scaleY": 1, "angle": 0,
+            "hasControls": False, "hasBorders": True,
+            "lockScalingX": True, "lockScalingY": True,
+            "lockRotation": True, "selectable": True, "evented": True,
             "objects": [
-                {"type": "rect", "left": 0, "top": 0, "width": rw, "height": rh,
-                 "fill": drag_colors[room_i % len(drag_colors)], "opacity": 0.9,
-                 "stroke": "#263238", "strokeWidth": 2, "selectable": False, "evented": False},
-                {"type": "textbox", "left": 8, "top": max(8, rh / 2 - 24),
-                 "width": max(40, rw - 16), "height": 48,
-                 "text": f"{room['Бөлме']}\n{float(room['Ұзындығы']):.1f} × {float(room['Ені']):.1f} м",
-                 "fontSize": 15, "textAlign": "center", "fill": "#263238",
-                 "editable": False, "selectable": False, "evented": False}
+                {
+                    "type": "rect", "left": -rw / 2, "top": -rh / 2,
+                    "width": rw, "height": rh,
+                    "originX": "left", "originY": "top",
+                    "fill": drag_colors[room_i % len(drag_colors)],
+                    "opacity": 0.92, "stroke": "#263238", "strokeWidth": 2,
+                    "strokeUniform": True, "selectable": False, "evented": False
+                },
+                {
+                    "type": "textbox", "left": -rw / 2 + 6,
+                    "top": -22, "width": max(30, rw - 12), "height": 44,
+                    "text": f"{room['Бөлме']}\n{float(room['Ұзындығы']):.1f} × {float(room['Ені']):.1f} м",
+                    "fontSize": 14, "textAlign": "center", "originX": "left",
+                    "fill": "#263238", "editable": False,
+                    "selectable": False, "evented": False
+                }
             ]
         })
+
     initial_drawing = {"version": "4.4.0", "objects": drag_objects}
     drag_result = st_canvas(
-        fill_color="rgba(0,0,0,0)", stroke_width=2, stroke_color="#263238",
-        background_color="#FFFFFF", height=canvas_h, width=canvas_w,
+        fill_color="rgba(0,0,0,0)", stroke_width=2,
+        stroke_color="#263238", background_color="#FFFFFF",
+        height=canvas_h, width=canvas_w,
         drawing_mode="transform", initial_drawing=initial_drawing,
         display_toolbar=False, update_streamlit=True,
         key=f"room_drag_canvas_{st.session_state.version}"
     )
-    st.caption("Бөлмені тінтуірмен ұстап сүйреңіз. Созу және бұру өшірілген — тек орнын ауыстыруға болады.")
-    if st.button("💾 Сүйреп жылжытылған бөлмелерді сақтау", type="primary", use_container_width=True,
-                 key=f"save_drag_rooms_{st.session_state.version}"):
+    st.caption("Тек бөлменің орнын ауыстырыңыз. Бөлмені созу және бұру бұғатталған.")
+
+    if st.button("💾 Сүйреп жылжытылған бөлмелерді сақтау", type="primary",
+                 use_container_width=True, key=f"save_drag_rooms_{st.session_state.version}"):
         try:
             canvas_data = drag_result.json_data if drag_result else None
-            canvas_objs = (canvas_data or {}).get("objects", [])
+            canvas_objs = [o for o in (canvas_data or {}).get("objects", []) if o.get("type") == "group"]
             if len(canvas_objs) != len(drag_rooms):
-                raise ValueError("Редактордан бөлмелердің толық дерегі алынбады. Қайта сүйреп көріңіз.")
+                raise ValueError("Барлық бөлме табылмады. Редакторды жаңартып, қайта жылжытыңыз.")
+
             candidate = drag_rooms.copy()
             for obj_i, obj in enumerate(canvas_objs):
-                if obj.get("type") != "group":
-                    raise ValueError("Бөлме объектісі танылмады. Бөлмелерді тек сүйреп жылжытыңыз.")
-                left, top = float(obj.get("left", 0)), float(obj.get("top", 0))
-                wpx = float(obj.get("width", 0)) * float(obj.get("scaleX", 1))
-                hpx = float(obj.get("height", 0)) * float(obj.get("scaleY", 1))
-                candidate.at[obj_i, "X"] = round((left - offset_x) / px_per_m, 3)
-                candidate.at[obj_i, "Y"] = round((canvas_h - offset_y - top - hpx) / px_per_m, 3)
+                rw, rh = room_pixel_sizes[obj_i]
+                cx = float(obj.get("left", 0))
+                cy = float(obj.get("top", 0))
+                candidate.at[obj_i, "X"] = round((cx - rw / 2 - offset_x) / px_per_m, 3)
+                candidate.at[obj_i, "Y"] = round((canvas_h - offset_y - cy - rh / 2) / px_per_m, 3)
+
             for _, rr in candidate.iterrows():
                 if (rr["X"] < -0.001 or rr["Y"] < -0.001 or
                     rr["X"] + rr["Ұзындығы"] > house_length + 0.001 or
@@ -1184,6 +1209,7 @@ try:
             overlaps = check_collisions(candidate)
             if overlaps:
                 raise ValueError("Бөлмелер қабаттасады: " + "; ".join(overlaps))
+
             st.session_state.rooms = clean_rooms(candidate)
             st.session_state.version += 1
             st.success("Бөлмелердің жаңа орындары сақталды.")
@@ -1191,7 +1217,7 @@ try:
         except Exception as drag_error:
             st.error(f"Жылжыту сақталмады: {drag_error}")
 except ImportError:
-    st.warning("Тінтуірмен сүйреу үшін requirements.txt файлына streamlit-drawable-canvas==0.9.3 қосыңыз.")
+    st.warning("Тінтуірмен сүйреу модулі орнатылмаған. requirements.txt ішіне streamlit-drawable-canvas==0.9.3 қосыңыз.")
 
 st.subheader("🖱️ Бөлмені қолмен жылжыту")
 st.caption("Бөлмені таңда да, X және Y координаталарын өзгерт. Бөлме мен оған бекітілген есік-терезелер бірге жылжиды.")
