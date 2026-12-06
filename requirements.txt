@@ -3,5 +3,5 @@ pandas
 matplotlib
 plotly
 ezdxf
-google-genai
-streamlit-drawable-canvas==0.9.3
+anthropic
+streamlit-drawable-canvas
