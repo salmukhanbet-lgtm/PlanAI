@@ -626,6 +626,14 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
      қабаттаспасын. Дәліз басқа бөлмелерге жанасып, есік арқылы байланыссын.
    - Бөлмелерді жай қатарға тізіп, олардың өлшемдерін үйді толтыру үшін
      пропорционалды созба. Әр бөлменің өлшемі оның функциясына сай сақталсын.
+   - Бірдей өлшемді барлық бөлмеге беруге қатаң тыйым салынады: әр бөлменің
+     ауданы функциясына қарай бөлек есептелсін.
+   - Үйдің пайдалы ішкі ауданының кемінде 75%-ын нақты бөлмелер мен дәліз
+     алып жатсын. Үйдің жартысын бос қалдырып, бөлмелерді бір бұрышқа жинама.
+   - Үйдің оң/сол жақ бөліктерін, ортасын және кіреберіс бағытын пайдаланып,
+     жоспарды бүкіл габаритке біркелкі әрі логикалық тарат.
+   - Дәліз тек жеке бөлме атауы болып қалмасын: ол кіреберіс пен жатын,
+     қоғамдық және санитарлық аймақтарды нақты геометриялық түрде жалғастырсын.
    - Егер бүкіл үй ауданы бөлмелермен толық жабылмаса, қалған аумақты
      дәліз/холл/қойма сияқты нақты функционалдық кеңістік ретінде жоспарла;
      ойдан шығарылған бос бөлме қалдырма.
@@ -654,90 +662,219 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 }}
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=instruction,
-        config={"response_mime_type": "application/json"}
-    )
+    last_error = None
 
-    answer = getattr(response, "text", None)
-    if not answer:
-        raise ValueError("Gemini бос жауап қайтарды. Сұранысты қысқартып қайта көріңіз.")
+    for attempt in range(1, 4):
+        current_instruction = instruction
+        if last_error:
+            current_instruction += f"""
 
-    answer = answer.strip()
-    answer = re.sub(r"^```(?:json)?\s*", "", answer, flags=re.IGNORECASE)
-    answer = re.sub(r"\s*```$", "", answer)
-    # Кейбір модель жауаптарына JSON-ның алды/соңына түсіндірме қосылып кетсе,
-    # бірінші толық объектіні бөліп аламыз.
-    if not answer.startswith("{"):
-        match = re.search(r"\{[\s\S]*\}", answer)
-        if not match:
-            raise ValueError("Gemini жауабынан JSON табылмады.")
-        answer = match.group(0)
+АЛДЫҢҒЫ ЖОСПАР ҚАБЫЛДАНБАДЫ. ҚАТЕЛЕРДІ ТҮЗЕТІП, ЖАҢА ЖОСПАР ҚҰР:
+{last_error}
 
-    try:
-        data = json.loads(answer)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Gemini жарамсыз JSON қайтарды: {exc}") from exc
-
-    rooms_data = data.get("rooms") if isinstance(data, dict) else None
-    if not isinstance(rooms_data, list) or not rooms_data:
-        note = data.get("notes", "") if isinstance(data, dict) else ""
-        raise ValueError(note or "Gemini жауабында бөлмелер тізімі жоқ.")
-
-    result = []
-    for index, item in enumerate(rooms_data, start=1):
-        if not isinstance(item, dict):
-            raise ValueError(f"{index}-бөлменің дерек пішімі қате.")
-        name = item.get("name", item.get("Бөлме"))
-        length = item.get("length", item.get("Ұзындығы"))
-        width = item.get("width", item.get("Ені"))
-        if name is None or length is None or width is None:
-            raise ValueError(f"{index}-бөлмеде атауы, ұзындығы немесе ені жоқ.")
-        x = item.get("x", item.get("X"))
-        y = item.get("y", item.get("Y"))
-        if x is None or y is None:
-            raise ValueError(
-                f"Gemini «{name}» бөлмесіне X/Y координаталарын бермеді. "
-                "Жоспарды координаталарымен қайта жасаңыз."
+ҚАЙТА ЖОБАЛАУ ТАЛАПТАРЫ:
+- Барлық бөлмелерді үйдің бүкіл аумағына логикалық таратып орналастыр.
+- Бөлмелердің өлшемдерін бірдей қылма; функциясына сай нақтыла.
+- Үй ауданының кемінде 75%-ын функционалдық бөлмелермен қамты.
+- Дәліз кіреберіспен және негізгі бөлмелерге апаратын жолдармен жанассын.
+- Координаталарды нақты қайта есепте. Бұрынғы қате координаталарды көшірме.
+"""
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=current_instruction,
+                config={"response_mime_type": "application/json"}
             )
-        result.append({
-            "Бөлме": str(name).strip(),
-            "Ұзындығы": float(length),
-            "Ені": float(width),
-            "X": float(x),
-            "Y": float(y)
-        })
 
-    plan = clean_rooms(pd.DataFrame(result))
-    if plan.empty:
-        raise ValueError("Gemini бос бөлме жоспарын жасады.")
+            answer = getattr(response, "text", None)
+            if not answer:
+                raise ValueError("Gemini бос жауап қайтарды.")
 
-    # Геометриялық валидация: шекара, қабаттасу және функционалдық өлшемдер.
-    for _, room in plan.iterrows():
-        if (room["X"] + room["Ұзындығы"] > house_length + 0.001 or
-            room["Y"] + room["Ені"] > house_width + 0.001):
-            raise ValueError(f"«{room['Бөлме']}» үйдің сыртқы шекарасынан асып кетті.")
-    collisions = check_collisions(plan)
-    if collisions:
-        raise ValueError("Gemini жоспарында бөлмелер қабаттасады: " + ", ".join(collisions))
+            answer = answer.strip()
+            answer = re.sub(r"^```(?:json)?\s*", "", answer, flags=re.IGNORECASE)
+            answer = re.sub(r"\s*```$", "", answer)
+            if not answer.startswith("{"):
+                match = re.search(r"\{[\s\S]*\}", answer)
+                if not match:
+                    raise ValueError("Gemini жауабынан JSON табылмады.")
+                answer = match.group(0)
 
-    for _, room in plan.iterrows():
-        name = str(room["Бөлме"]).lower()
-        a, b = float(room["Ұзындығы"]), float(room["Ені"])
-        area = a * b
-        if "дәліз" in name and min(a, b) < 1.1:
-            raise ValueError("Дәліздің ені 1.1 м-ден аз. Gemini-ден дәлізді кеңейтуді сұраңыз.")
-        if any(k in name for k in ["дәретхана", "туалет", "wc"]) and not any(k in name for k in ["ванна", "жуын", "душ", "санузел"]):
-            if min(a, b) < 1.1 or area < 1.8:
-                raise ValueError("Дәретхана өлшемі тым кішкентай: кемінде шамамен 1.2×1.5 м қажет.")
-        if any(k in name for k in ["санузел", "жуынатын", "ванна", "душ"]):
-            if min(a, b) < 1.5 or area < 3.2:
-                raise ValueError("Санузел өлшемі тым кішкентай: біріктірілген бөлме үшін кемінде шамамен 1.6×2.0 м қарастырыңыз.")
-        if "жатын" in name and (min(a, b) < 2.7 or area < 9.0):
-            raise ValueError("Жатын бөлме өлшемі тұрғын үйге тым кішкентай (бағдар: кемінде 9 м²).")
+            data = json.loads(answer)
+            rooms_data = data.get("rooms") if isinstance(data, dict) else None
+            if not isinstance(rooms_data, list) or not rooms_data:
+                note = data.get("notes", "") if isinstance(data, dict) else ""
+                raise ValueError(note or "Gemini жауабында бөлмелер тізімі жоқ.")
 
-    return plan
+            result = []
+            for index, item in enumerate(rooms_data, start=1):
+                if not isinstance(item, dict):
+                    raise ValueError(f"{index}-бөлменің дерек пішімі қате.")
+                name = item.get("name", item.get("Бөлме"))
+                length = item.get("length", item.get("Ұзындығы"))
+                width = item.get("width", item.get("Ені"))
+                x = item.get("x", item.get("X"))
+                y = item.get("y", item.get("Y"))
+                if None in (name, length, width, x, y):
+                    raise ValueError(
+                        f"{index}-бөлмеде атау, өлшем немесе X/Y координатасы жоқ."
+                    )
+                result.append({
+                    "Бөлме": str(name).strip(),
+                    "Ұзындығы": float(length),
+                    "Ені": float(width),
+                    "X": float(x),
+                    "Y": float(y)
+                })
+
+            plan = clean_rooms(pd.DataFrame(result))
+            if plan.empty:
+                raise ValueError("Gemini бос бөлме жоспарын жасады.")
+
+            # Шекара және қабаттасу.
+            for _, room in plan.iterrows():
+                if (room["X"] + room["Ұзындығы"] > house_length + 0.001 or
+                    room["Y"] + room["Ені"] > house_width + 0.001):
+                    raise ValueError(
+                        f"«{room['Бөлме']}» бөлмесі үйдің сыртқы шекарасынан шығып кетті."
+                    )
+            collisions = check_collisions(plan)
+            if collisions:
+                raise ValueError("Бөлмелер қабаттасады: " + ", ".join(collisions))
+
+            # Әр функцияға сай ең төменгі өлшемдер.
+            for _, room in plan.iterrows():
+                name = str(room["Бөлме"]).lower()
+                a, b = float(room["Ұзындығы"]), float(room["Ені"])
+                area = a * b
+                if "дәліз" in name and min(a, b) < 1.1:
+                    raise ValueError("Дәліздің ені кемінде 1.1 м болуы керек.")
+                if any(k in name for k in ["дәретхана", "туалет", "wc"]) and not any(
+                    k in name for k in ["ванна", "жуын", "душ", "санузел"]
+                ):
+                    if min(a, b) < 1.1 or area < 1.8:
+                        raise ValueError("Жеке дәретхана тым кішкентай; кемінде 1.2×1.5 м шамасын сақта.")
+                if any(k in name for k in ["санузел", "жуынатын", "ванна", "душ"]):
+                    if min(a, b) < 1.5 or area < 3.2:
+                        raise ValueError("Санузел тым кішкентай; кемінде шамамен 1.6×2.0 м жаса.")
+                if "жатын" in name and (min(a, b) < 2.7 or area < 9.0):
+                    raise ValueError("Жатын бөлме тым кішкентай; кемінде 9 м² және ені 2.7 м болсын.")
+                if "ас үй" in name or "асүй" in name:
+                    if min(a, b) < 2.4 or area < 7.2:
+                        raise ValueError("Асүй тым кішкентай; кемінде шамамен 2.4×3.0 м жаса.")
+
+            # Үйдің едәуір бөлігі пайдаланылмай қалмауы керек.
+            house_area = float(house_length) * float(house_width)
+            used_area = float((plan["Ұзындығы"] * plan["Ені"]).sum())
+            utilization = used_area / house_area if house_area else 0
+            if utilization < 0.72:
+                raise ValueError(
+                    f"Бөлмелер үй ауданының тек {utilization:.0%}-ын алып тұр. "
+                    "Үйдің үлкен бөлігі бос қалған; бөлмелерді бүкіл габаритке таратып, "
+                    "қалған пайдалы орынды холл/дәліз/қойма сияқты нақты кеңістікке бөл."
+                )
+
+            # Пайдаланушы нақты сан көрсеткен негізгі бөлмелерді Gemini түсіріп
+            # қалдырмағанын тексеру.
+            bedroom_request = re.search(
+                r"(\d+)\s*(?:дана\s*)?(?:жатын\s*бөлме|спальн)", user_request, re.IGNORECASE
+            )
+            if bedroom_request:
+                expected_bedrooms = int(bedroom_request.group(1))
+                actual_bedrooms = sum(
+                    "жатын" in str(name).lower() or "спальн" in str(name).lower()
+                    for name in plan["Бөлме"]
+                )
+                if actual_bedrooms != expected_bedrooms:
+                    raise ValueError(
+                        f"Сұраныста {expected_bedrooms} жатын бөлме бар, "
+                        f"ал жоспарда {actual_bedrooms} ғана. Санын дәл сақта."
+                    )
+
+            toilet_request = re.search(
+                r"(\d+)\s*(?:дана\s*)?(?:дәретхана|туалет|санузел|сан\s*торап)",
+                user_request, re.IGNORECASE
+            )
+            if toilet_request:
+                expected_toilets = int(toilet_request.group(1))
+                toilet_names = [
+                    str(name).lower() for name in plan["Бөлме"]
+                    if any(k in str(name).lower() for k in ["дәретхана", "туалет", "санузел"])
+                ]
+                if len(toilet_names) != expected_toilets:
+                    raise ValueError(
+                        f"Сұраныста {expected_toilets} санитарлық бөлме сұралды, "
+                        f"ал жоспарда {len(toilet_names)} ғана. Санын дәл сақта."
+                    )
+
+            # Бөлмелер бір-бірінен алшақ қалмай, ортақ жоспар ретінде байланысуы керек.
+            # Қабырға қалыңдығы/есік ойығы үшін 0.25 м жуықтық рұқсат етіледі.
+            n = len(plan)
+            graph = {i: set() for i in range(n)}
+            for i in range(n):
+                a = plan.iloc[i]
+                for j in range(i + 1, n):
+                    b = plan.iloc[j]
+                    x_overlap = min(a["X"] + a["Ұзындығы"], b["X"] + b["Ұзындығы"]) - max(a["X"], b["X"])
+                    y_overlap = min(a["Y"] + a["Ені"], b["Y"] + b["Ені"]) - max(a["Y"], b["Y"])
+                    vertical_near = (
+                        abs((a["X"] + a["Ұзындығы"]) - b["X"]) <= 0.25 or
+                        abs((b["X"] + b["Ұзындығы"]) - a["X"]) <= 0.25
+                    ) and y_overlap >= 0.6
+                    horizontal_near = (
+                        abs((a["Y"] + a["Ені"]) - b["Y"]) <= 0.25 or
+                        abs((b["Y"] + b["Ені"]) - a["Y"]) <= 0.25
+                    ) and x_overlap >= 0.6
+                    if vertical_near or horizontal_near:
+                        graph[i].add(j)
+                        graph[j].add(i)
+
+            hall_indices = [
+                i for i, name in enumerate(plan["Бөлме"].astype(str).str.lower())
+                if "дәліз" in name or "холл" in name
+            ]
+            if not hall_indices:
+                raise ValueError("Жоспарда дәліз/холл жоқ. Кіреберістен тарайтын дәліз қос.")
+            # Кіреберіс дәлізге тікелей жанасуы тиіс.
+            entrance_indices = [
+                i for i, name in enumerate(plan["Бөлме"].astype(str).str.lower())
+                if "кіреберіс" in name or "тамбур" in name or "вход" in name
+            ]
+            if entrance_indices and not any(
+                graph[i].intersection(set(hall_indices)) for i in entrance_indices
+            ):
+                raise ValueError(
+                    "Кіреберіс дәлізге тікелей жалғаспаған. Кіреберісті дәлізге жанастыр."
+                )
+
+            reachable = set(hall_indices)
+            stack = list(hall_indices)
+            while stack:
+                node = stack.pop()
+                for neighbor in graph[node]:
+                    if neighbor not in reachable:
+                        reachable.add(neighbor)
+                        stack.append(neighbor)
+            disconnected = [
+                str(plan.iloc[i]["Бөлме"])
+                for i in range(n) if i not in reachable
+            ]
+            if disconnected:
+                raise ValueError(
+                    "Мына бөлмелер дәлізбен геометриялық тұрғыда байланыспаған: "
+                    + ", ".join(disconnected)
+                    + ". Оларды дәлізге жанастырып қайта орналастыр."
+                )
+
+            return plan
+
+        except Exception as error:
+            last_error = f"{type(error).__name__}: {error}"
+
+    raise ValueError(
+        "Gemini үш рет қайта жоспарлағанымен, жарамды планировка жасай алмады. "
+        "Жоспар автоматты түрде қате шаблонмен алмастырылған жоқ. Соңғы қате: "
+        + str(last_error)
+    )
 
 def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
     """Gemini қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
@@ -749,24 +886,17 @@ def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
             )
             return ai_plan, "Gemini үй жоспарын көрсетілген өлшемдерге сай жасады."
         except Exception as error:
-            error_text = f"{type(error).__name__}: {error}"
-            try:
-                fallback = create_default_plan(house_length, house_width)
-                return fallback, (
-                    "Gemini жоспар жасай алмады. Оның орнына сіз енгізген "
-                    f"{house_length:g} × {house_width:g} м өлшеміне автоматты "
-                    f"жоспар жасалды. Gemini қатесі: {error_text}"
-                )
-            except Exception as fallback_error:
-                raise ValueError(
-                    f"Gemini қатесі: {error_text}. "
-                    f"Автоматты жоспар да жасалмады: {fallback_error}"
-                )
+            # Пайдаланушы нақты талап бергенде, оны елемейтін стандартты
+            # шаблонды көрсетуге болмайды: қатені ашық хабарлаймыз.
+            raise ValueError(
+                "Сұранысқа сай архитектуралық жоспар жасалмады. "
+                "Бұрынғы жоспар сақталды. Себебі: "
+                f"{type(error).__name__}: {error}"
+            )
 
-    fallback = create_default_plan(house_length, house_width)
-    return fallback, (
-        "GEMINI_API_KEY табылмады. Gemini қолданылмады, бірақ сіз енгізген "
-        f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
+    raise ValueError(
+        "GEMINI_API_KEY табылмады. Пайдаланушының жеке сұранысын AI-сіз "
+        "дұрыс орындау мүмкін емес. Streamlit Secrets ішіне GEMINI_API_KEY енгізіңіз."
     )
 
 
