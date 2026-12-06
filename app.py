@@ -33,18 +33,9 @@ st.caption("Бір қабатты тікбұрышты немесе L-тәріз
 # 2. БАСТАПҚЫ ҮЙ ЖОСПАРЫ: 20 × 10 М
 # =====================================================
 
-DEFAULT_ROOMS = [
-    {"Бөлме": "Қонақ бөлме", "Ұзындығы": 6.0, "Ені": 5.0, "X": 0.0, "Y": 0.0},
-    {"Бөлме": "Ас үй", "Ұзындығы": 4.0, "Ені": 5.0, "X": 6.0, "Y": 0.0},
-    {"Бөлме": "Жатын бөлме 1", "Ұзындығы": 5.0, "Ені": 5.0, "X": 10.0, "Y": 0.0},
-    {"Бөлме": "Жатын бөлме 2", "Ұзындығы": 5.0, "Ені": 5.0, "X": 15.0, "Y": 0.0},
+ROOM_COLUMNS = ["Бөлме", "Ұзындығы", "Ені", "X", "Y"]
+ROOM_REQUIREMENT_COLUMNS = ["Бөлме атауы", "Саны", "Қалаған ауданы (м²)", "Қосымша талап"]
 
-    {"Бөлме": "Дәліз", "Ұзындығы": 4.0, "Ені": 5.0, "X": 0.0, "Y": 5.0},
-    {"Бөлме": "Жуынатын бөлме", "Ұзындығы": 3.0, "Ені": 5.0, "X": 4.0, "Y": 5.0},
-    {"Бөлме": "Жатын бөлме 3", "Ұзындығы": 5.0, "Ені": 5.0, "X": 7.0, "Y": 5.0},
-    {"Бөлме": "Қойма", "Ұзындығы": 3.0, "Ені": 5.0, "X": 12.0, "Y": 5.0},
-    {"Бөлме": "Кір жуатын бөлме", "Ұзындығы": 5.0, "Ені": 5.0, "X": 15.0, "Y": 5.0},
-]
 
 COLORS = [
     "#D8EAF5", "#FCE4D6", "#E2F0D9", "#FFF2CC",
@@ -58,7 +49,10 @@ OPENING_COLUMNS = [
 ]
 
 if "rooms" not in st.session_state:
-    st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
+    st.session_state.rooms = pd.DataFrame(columns=ROOM_COLUMNS)
+
+if "room_requirements" not in st.session_state:
+    st.session_state.room_requirements = pd.DataFrame(columns=ROOM_REQUIREMENT_COLUMNS)
 
 if "openings" not in st.session_state:
     st.session_state.openings = pd.DataFrame(columns=OPENING_COLUMNS)
@@ -68,6 +62,14 @@ if "version" not in st.session_state:
 
 if "ai_message" not in st.session_state:
     st.session_state.ai_message = ""
+
+# Жаңа бос-бастапқы жоба схемасы: бұрынғы нұсқадан қалған дайын бөлмелерді бір рет тазарту.
+if st.session_state.get("room_schema_version") != 2:
+    st.session_state.rooms = pd.DataFrame(columns=ROOM_COLUMNS)
+    st.session_state.room_requirements = pd.DataFrame(columns=ROOM_REQUIREMENT_COLUMNS)
+    st.session_state.openings = pd.DataFrame(columns=OPENING_COLUMNS)
+    st.session_state.ai_message = ""
+    st.session_state.room_schema_version = 2
 
 
 # =====================================================
@@ -271,73 +273,6 @@ def snap_rooms(df, grid=0.1, tolerance=0.35, house_length=None, house_width=None
 
 
 # =====================================================
-# 5. ДАЙЫН 10 × 20 М ЖОСПАРЫН ҚҰРУ
-# =====================================================
-
-def create_default_plan(length=20.0, width=10.0):
-    """
-    Үйдің сыртқы өлшемі: ұзындығы 20 м, ені 10 м.
-    Бөлмелер өлшемдері берілген үй өлшеміне бейімделеді.
-    """
-
-    if length <= 0 or width <= 0:
-        raise ValueError("Үй өлшемдері нөлден үлкен болуы керек.")
-
-    first_row = width / 2
-    second_row = width - first_row
-
-    first_lengths = [
-        length * 0.30,
-        length * 0.20,
-        length * 0.25,
-        length * 0.25
-    ]
-
-    second_lengths = [
-        length * 0.20,
-        length * 0.15,
-        length * 0.25,
-        length * 0.15,
-        length * 0.25
-    ]
-
-    rooms = []
-    x = 0.0
-
-    first_names = [
-        "Қонақ бөлме", "Ас үй",
-        "Жатын бөлме 1", "Жатын бөлме 2"
-    ]
-
-    for name, room_length in zip(first_names, first_lengths):
-        rooms.append({
-            "Бөлме": name,
-            "Ұзындығы": room_length,
-            "Ені": first_row,
-            "X": x,
-            "Y": 0.0
-        })
-        x += room_length
-
-    x = 0.0
-
-    second_names = [
-        "Дәліз", "Жуынатын бөлме",
-        "Жатын бөлме 3", "Қойма",
-        "Кір жуатын бөлме"
-    ]
-
-    for name, room_length in zip(second_names, second_lengths):
-        rooms.append({
-            "Бөлме": name,
-            "Ұзындығы": room_length,
-            "Ені": second_row,
-            "X": x,
-            "Y": first_row
-        })
-        x += room_length
-
-    return clean_rooms(pd.DataFrame(rooms))# =====================================================
 # 6. GEMINI AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
 # =====================================================
 
@@ -731,7 +666,7 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Т�
     client = genai.Client(api_key=api_key)
     user_request = (prompt or "").strip()
     if not user_request:
-        user_request = "Ыңғайлы, функционалды бір қабатты тұрғын үй жоспарын жаса."
+        raise ValueError("Алдымен бөлмелер тізімін немесе архитектуралық талаптарыңызды енгізіңіз.")
 
     instruction = f"""
 СЕН — ТҰРҒЫН ҮЙ ЖОСПАРЛАУШЫСЫ ЖӘНЕ ФУНКЦИОНАЛДЫҚ ЗОНАЛАУ МАМАНЫСЫҢ.
@@ -786,6 +721,11 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Т�
      кіреберіс/тамбур шамамен 1.8×2.0 м немесе одан үлкен болсын.
    - Санузелге есік ашылуы, унитаз алдындағы бос орын және раковина/душ
      орналасуы ескерілсін; 1×1 м сияқты шынайы емес өлшемдерге жол берме.
+   - Өлшемдер эргономикалық жобалау бағдарларына сай таңдалсын; Қазақстанның
+     міндетті құрылыс нормасының нақты тармағы тексерілмесе, оны заңды норма деп
+     көрсетпе. Күмәнді немесе сыймайтын талаптарды notes ішінде ашық түсіндір.
+   - Бөлме ауданы пайдаланушы кестесінде көрсетілсе, оны нысаналы аудан ретінде
+     сақта; сыймаса, үнсіз өзгертпей, notes ішінде себебін көрсет.
 4. ҚОЛЖЕТІМДІЛІК ЖӘНЕ БАЙЛАНЫС:
    - Әр бөлмеге дәлізден немесе ортақ қоғамдық аймақтан кіру мүмкін болсын.
    - Ешбір бөлме тұйықталып қалмасын; бір бөлмеден екіншісіне өтуге мәжбүр
@@ -1374,6 +1314,31 @@ def create_3d_plot(rooms, house_length=None, house_width=None,
     )
 
     return fig# =====================================================
+# 11. ПАЙДАЛАНУШЫНЫҢ БАСТАПҚЫ ТАПСЫРМАСЫ
+# =====================================================
+
+st.divider()
+st.subheader("📝 1. Жобаланатын бөлмелерді өзіңіз енгізіңіз")
+st.caption(
+    "Бастапқы бөлмелер автоматты түрде берілмейді. Төмендегі кестеге өзіңізге қажет "
+    "бөлмелерді қосыңыз немесе оң жақтағы мәтін өрісінде еркін сипаттаңыз. "
+    "Бөлме өлшемін бос қалдырсаңыз, AI бөлменің қызметіне қарай ұсыныс жасайды."
+)
+
+requirements_editor = st.data_editor(
+    st.session_state.room_requirements,
+    num_rows="dynamic",
+    use_container_width=True,
+    key="room_requirements_editor",
+    column_config={
+        "Бөлме атауы": st.column_config.TextColumn("Бөлме атауы", required=True),
+        "Саны": st.column_config.NumberColumn("Саны", min_value=1, max_value=20, step=1),
+        "Қалаған ауданы (м²)": st.column_config.NumberColumn("Қалаған ауданы (м²)", min_value=0.0, max_value=500.0, step=0.5),
+        "Қосымша талап": st.column_config.TextColumn("Қосымша талап")
+    }
+)
+
+# =====================================================
 # 11. SIDEBAR — GEMINI БАПТАУЛАРЫ
 # =====================================================
 
@@ -1448,14 +1413,40 @@ st.sidebar.caption(
 )
 
 ai_prompt = st.sidebar.text_area(
-    "Үйге қойылатын талаптар",
-    value="3 жатын бөлме, қонақ бөлме, ас үй, жуынатын бөлме және дәліз болсын.",
-    height=120
+    "🤖 AI-ға архитектуралық тапсырма",
+    value="",
+    placeholder=(
+        "Мысалы: 150 м² бір қабатты үй. 2 жатын бөлме, қонақ бөлме, "
+        "ас үй, 2 дәретхана болсын. Кіреберіс орталық дәлізге қосылсын; "
+        "дәліз барлық бөлмелерге ыңғайлы жол ашсын. Ас үй қонақ бөлмеге жақын болсын..."
+    ),
+    height=170,
+    help="Бөлмелер саны, үй ішіндегі байланыс, кіреберіс бағыты, жарық, сақтау орны және өзге талаптарды еркін жазыңыз."
 )
+
+# Кестедегі бөлме талаптарын AI-ға түсінікті мәтінге айналдыру.
+requirement_lines = []
+for _, req in requirements_editor.iterrows():
+    room_name = str(req.get("Бөлме атауы", "")).strip()
+    if not room_name or room_name.lower() == "nan":
+        continue
+    count = req.get("Саны", 1)
+    area = req.get("Қалаған ауданы (м²)", None)
+    extra = str(req.get("Қосымша талап", "")).strip()
+    line = f"- {room_name}: саны {int(count) if pd.notna(count) else 1}"
+    if pd.notna(area) and float(area) > 0:
+        line += f", қалаған ауданы {float(area):g} м²"
+    if extra and extra.lower() != "nan":
+        line += f", қосымша талап: {extra}"
+    requirement_lines.append(line)
+
+combined_ai_prompt = ai_prompt.strip()
+if requirement_lines:
+    combined_ai_prompt += "\n\nПАЙДАЛАНУШЫ ЕНГІЗГЕН БӨЛМЕЛЕР ТІЗІМІ:\n" + "\n".join(requirement_lines)
 
 # Сұраныс мәтінінде нақты габарит болса, ол sidebar өлшемдерінен басым болады.
 request_length, request_width, dimensions_from_prompt = extract_house_dimensions(
-    ai_prompt, house_length, house_width
+    combined_ai_prompt, house_length, house_width
 )
 if dimensions_from_prompt:
     house_length, house_width = request_length, request_width
@@ -1470,8 +1461,11 @@ if st.sidebar.button(
 ):
     with st.spinner("Үй жоспары дайындалып жатыр..."):
         try:
+            if not combined_ai_prompt.strip():
+                raise ValueError("Алдымен бөлме кестесіне кемінде бір бөлме қосыңыз немесе AI тапсырмасы өрісіне талаптарыңызды жазыңыз.")
+            st.session_state.room_requirements = requirements_editor.copy()
             new_plan, message = generate_plan_with_fallback(
-                ai_prompt, api_key, house_length, house_width, footprint, notch_width, notch_height
+                combined_ai_prompt, api_key, house_length, house_width, footprint, notch_width, notch_height
             )
             st.session_state.rooms = new_plan
             st.session_state.openings = pd.DataFrame(
@@ -1489,33 +1483,9 @@ if st.session_state.ai_message:
 
 
 # =====================================================
-# 12. GEMINI-СІЗ АВТОМАТТЫ ЖОСПАР
+# 12. AI-СІЗ ШАБЛОН ЖОСПАР ЖАСАУ АЛЫП ТАСТАЛДЫ
 # =====================================================
-
-st.sidebar.subheader("🏠 Автоматты жоспар")
-st.sidebar.write(
-    "Gemini істемесе де, жоғарыда енгізілген өлшемдермен жоспар жасалады."
-)
-
-if st.sidebar.button(
-    "🏠 Енгізілген өлшеммен жоспар жасау",
-    use_container_width=True
-):
-    try:
-        st.session_state.rooms = create_default_plan(
-            house_length, house_width
-        )
-        st.session_state.openings = pd.DataFrame(
-            columns=OPENING_COLUMNS
-        )
-        st.session_state.ai_message = (
-            f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
-        )
-        st.session_state.version += 1
-        st.rerun()
-    except Exception as error:
-        st.sidebar.error(f"Автоматты жоспар қатесі: {error}")
-
+# Пайдаланушы нақты тапсырма енгізбесе, жүйе ойдан бөлмелер қоспайды.
 
 # =====================================================
 # 13. БӨЛМЕ ӨЛШЕМДЕРІН ӨҢДЕУ
@@ -1525,9 +1495,12 @@ st.divider()
 st.subheader("📐 1. Бөлме өлшемдері мен координаталары")
 
 st.write(
-    "Кестедегі ұзындық, ен, X және Y мәндерін өзгертіп, "
-    "«Бөлмелерді сақтау» батырмасын бас."
+    "AI жоспар жасағаннан кейін бөлмелердің өлшемі мен координаталарын өңдеңіз. "
+    "Жоспар әлі жасалмаса, кесте бос тұрады; қажет болса осы жерден қолмен де бөлме қоса аласыз."
 )
+
+if st.session_state.rooms.empty:
+    st.info("Әзірге бөлмелер енгізілген жоқ. Бөлмелерді жоғарыдағы тапсырма кестесіне қосып, AI арқылы жоспар жасаңыз немесе төмендегі бос кестеге қолмен енгізіңіз.")
 
 edited_rooms = st.data_editor(
     st.session_state.rooms,
@@ -1581,13 +1554,13 @@ with save_col:
 
 with reset_col:
     if st.button(
-        "↩️ Бастапқы жоспарды қалпына келтіру",
+        "🗑️ Бөлмелерді тазарту",
         use_container_width=True
     ):
-        st.session_state.rooms = pd.DataFrame(DEFAULT_ROOMS)
-        st.session_state.openings = pd.DataFrame(
-            columns=OPENING_COLUMNS
-        )
+        st.session_state.rooms = pd.DataFrame(columns=ROOM_COLUMNS)
+        st.session_state.room_requirements = pd.DataFrame(columns=ROOM_REQUIREMENT_COLUMNS)
+        st.session_state.openings = pd.DataFrame(columns=OPENING_COLUMNS)
+        st.session_state.ai_message = ""
         st.session_state.version += 1
         st.rerun()
 
@@ -2073,7 +2046,9 @@ if outside_rooms or collisions:
             ". Үй өлшемін үлкейтіңіз немесе бөлмелер санын азайтыңыз."
         )
 
-if not outside_rooms and not collisions:
+if current_rooms.empty:
+    st.warning("Жоспар әлі жасалған жоқ. AI тапсырмасын енгізіп, «AI арқылы үй жобасын жасау» батырмасын басыңыз.")
+elif not outside_rooms and not collisions:
     st.success(
         f"Барлық бөлме {house_length:g} × {house_width:g} м үй шекарасының ішінде "
         "және бір-бірімен қабаттаспайды."
