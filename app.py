@@ -11,6 +11,7 @@ import re
 import math
 
 from google import genai
+from streamlit_drawable_canvas import st_canvas
 
 
 # =====================================================
@@ -1116,6 +1117,107 @@ with reset_col:
         st.rerun()
 
 
+st.subheader("🖱️ 2D редактор — бөлмені тінтуірмен сүйреп жылжыту")
+st.caption("Бөлменің ішінен ұстап, тінтуірмен жаңа орынға сүйреңіз. Өлшемі өзгермейді. Сақтағанда сыртқы шекара мен қабаттасу тексеріледі.")
+
+try:
+    from PIL import Image
+    drag_rooms = clean_rooms(st.session_state.rooms)
+    canvas_w, canvas_h = 1100, 650
+    pad_x, pad_y = 55, 45
+    px_per_m = min((canvas_w - 2 * pad_x) / max(float(house_length), 0.1),
+                   (canvas_h - 2 * pad_y) / max(float(house_width), 0.1))
+    plan_w, plan_h = float(house_length) * px_per_m, float(house_width) * px_per_m
+    offset_x, offset_y = (canvas_w - plan_w) / 2, (canvas_h - plan_h) / 2
+    drag_colors = ["#D8EAF5", "#FCE4D6", "#E2F0D9", "#FFF2CC", "#E4DFEC", "#DDEBF7", "#F4CCCC", "#D9EAD3", "#FCE5CD"]
+    drag_objects = []
+    for room_i, room in drag_rooms.iterrows():
+        rx = offset_x + float(room["X"]) * px_per_m
+        ry = canvas_h - offset_y - (float(room["Y"]) + float(room["Ені"])) * px_per_m
+        rw, rh = float(room["Ұзындығы"]) * px_per_m, float(room["Ені"]) * px_per_m
+        drag_objects.append({
+            "type": "group", "left": rx, "top": ry, "width": rw, "height": rh,
+            "scaleX": 1, "scaleY": 1, "angle": 0, "originX": "left", "originY": "top",
+            "hasControls": False, "hasBorders": True, "lockScalingX": True,
+            "lockScalingY": True, "lockRotation": True, "subTargetCheck": False,
+            "objects": [
+                {"type": "rect", "left": 0, "top": 0, "width": rw, "height": rh,
+                 "fill": drag_colors[room_i % len(drag_colors)], "opacity": 0.9,
+                 "stroke": "#263238", "strokeWidth": 2, "selectable": False, "evented": False},
+                {"type": "textbox", "left": 8, "top": max(8, rh / 2 - 24),
+                 "width": max(40, rw - 16), "height": 48,
+                 "text": f"{room['Бөлме']}\n{float(room['Ұзындығы']):.1f} × {float(room['Ені']):.1f} м",
+                 "fontSize": 15, "textAlign": "center", "fill": "#263238",
+                 "editable": False, "selectable": False, "evented": False}
+            ]
+        })
+    initial_drawing = {"version": "4.4.0", "objects": drag_objects}
+    drag_result = st_canvas(
+        fill_color="rgba(0,0,0,0)", stroke_width=2, stroke_color="#263238",
+        background_color="#FFFFFF", height=canvas_h, width=canvas_w,
+        drawing_mode="transform", initial_drawing=initial_drawing,
+        display_toolbar=False, update_streamlit=True,
+        key=f"room_drag_canvas_{st.session_state.version}"
+    )
+    st.caption("Бөлмені тінтуірмен ұстап сүйреңіз. Созу және бұру өшірілген — тек орнын ауыстыруға болады.")
+    if st.button("💾 Сүйреп жылжытылған бөлмелерді сақтау", type="primary", use_container_width=True,
+                 key=f"save_drag_rooms_{st.session_state.version}"):
+        try:
+            canvas_data = drag_result.json_data if drag_result else None
+            canvas_objs = (canvas_data or {}).get("objects", [])
+            if len(canvas_objs) != len(drag_rooms):
+                raise ValueError("Редактордан бөлмелердің толық дерегі алынбады. Қайта сүйреп көріңіз.")
+            candidate = drag_rooms.copy()
+            for obj_i, obj in enumerate(canvas_objs):
+                if obj.get("type") != "group":
+                    raise ValueError("Бөлме объектісі танылмады. Бөлмелерді тек сүйреп жылжытыңыз.")
+                left, top = float(obj.get("left", 0)), float(obj.get("top", 0))
+                wpx = float(obj.get("width", 0)) * float(obj.get("scaleX", 1))
+                hpx = float(obj.get("height", 0)) * float(obj.get("scaleY", 1))
+                candidate.at[obj_i, "X"] = round((left - offset_x) / px_per_m, 3)
+                candidate.at[obj_i, "Y"] = round((canvas_h - offset_y - top - hpx) / px_per_m, 3)
+            for _, rr in candidate.iterrows():
+                if (rr["X"] < -0.001 or rr["Y"] < -0.001 or
+                    rr["X"] + rr["Ұзындығы"] > house_length + 0.001 or
+                    rr["Y"] + rr["Ені"] > house_width + 0.001):
+                    raise ValueError(f"«{rr['Бөлме']}» үйдің сыртқы шекарасынан шығып кетті.")
+            overlaps = check_collisions(candidate)
+            if overlaps:
+                raise ValueError("Бөлмелер қабаттасады: " + "; ".join(overlaps))
+            st.session_state.rooms = clean_rooms(candidate)
+            st.session_state.version += 1
+            st.success("Бөлмелердің жаңа орындары сақталды.")
+            st.rerun()
+        except Exception as drag_error:
+            st.error(f"Жылжыту сақталмады: {drag_error}")
+except ImportError:
+    st.warning("Тінтуірмен сүйреу үшін requirements.txt файлына streamlit-drawable-canvas==0.9.3 қосыңыз.")
+
+st.subheader("🖱️ Бөлмені қолмен жылжыту")
+st.caption("Бөлмені таңда да, X және Y координаталарын өзгерт. Бөлме мен оған бекітілген есік-терезелер бірге жылжиды.")
+move_room_names = st.session_state.rooms["Бөлме"].tolist() if not st.session_state.rooms.empty else []
+if move_room_names:
+    move_room_name = st.selectbox("Жылжытылатын бөлме", move_room_names, key=f"move_room_select_{st.session_state.version}")
+    move_room_row = st.session_state.rooms[st.session_state.rooms["Бөлме"] == move_room_name].iloc[0]
+    room_c1, room_c2 = st.columns(2)
+    with room_c1:
+        new_room_x = st.number_input("Жаңа X координатасы (м)", min_value=0.0, max_value=max(0.0, float(house_length) - float(move_room_row["Ұзындығы"])), value=min(float(move_room_row["X"]), max(0.0, float(house_length) - float(move_room_row["Ұзындығы"]))), step=0.1, key=f"move_room_x_{st.session_state.version}_{move_room_name}")
+    with room_c2:
+        new_room_y = st.number_input("Жаңа Y координатасы (м)", min_value=0.0, max_value=max(0.0, float(house_width) - float(move_room_row["Ені"])), value=min(float(move_room_row["Y"]), max(0.0, float(house_width) - float(move_room_row["Ені"]))), step=0.1, key=f"move_room_y_{st.session_state.version}_{move_room_name}")
+    if st.button("↔️ Бөлменің орнын сақтау", key=f"apply_room_move_{st.session_state.version}", type="primary"):
+        moved_rooms = st.session_state.rooms.copy()
+        room_idx = moved_rooms.index[moved_rooms["Бөлме"] == move_room_name][0]
+        moved_rooms.at[room_idx, "X"] = float(new_room_x)
+        moved_rooms.at[room_idx, "Y"] = float(new_room_y)
+        try:
+            st.session_state.rooms = clean_rooms(moved_rooms)
+            st.session_state.version += 1
+            st.success("Бөлме жаңа координатаға жылжытылды. Оған бекітілген есік пен терезелер қабырғада бірге қалады.")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Бөлмені жылжыту қатесі: {e}")
+
+
 # =====================================================
 # 14. БӨЛМЕЛЕРДІ АВТОМАТТЫ ТҮЙІСТІРУ
 # =====================================================
@@ -1228,7 +1330,108 @@ else:
             except Exception as e:
                 st.error(f"Орналастыру қатесі: {e}")
 
-# 16. ЕСІК ПЕН ТЕРЕЗЕ КЕСТЕСІ
+# 16. ЕСІК ПЕН ТЕРЕЗЕНІ ҚАБЫРҒА БОЙЫМЕН ҚОЛМЕН ЖЫЛЖЫТУ
+# =====================================================
+
+st.subheader("↔️ Есікті қабырға бойымен қолмен жылжыту")
+st.caption(
+    "Есікті таңда да, сырғытпамен қабырға бойындағы орнын өзгерт. "
+    "Есік тек таңдалған қабырғаның бойымен қозғалады; қабырғадан шығып кетпейді."
+)
+
+door_rows = st.session_state.openings[
+    st.session_state.openings["Түрі"] == "Есік"
+] if not st.session_state.openings.empty else pd.DataFrame(columns=OPENING_COLUMNS)
+
+if door_rows.empty:
+    st.info("Алдымен есік қос. Содан кейін оны қабырға бойымен жылжыта аласың.")
+else:
+    door_options = {
+        int(idx): (
+            f"{row['Бөлме']} — {row['Қабырға']} қабырға, "
+            f"есік {float(row['Ені']):.2f} м (№{int(idx)+1})"
+        )
+        for idx, row in door_rows.iterrows()
+    }
+    selected_door_idx = st.selectbox(
+        "Жылжытылатын есік",
+        options=list(door_options.keys()),
+        format_func=lambda idx: door_options[idx],
+        key=f"move_door_select_{st.session_state.version}"
+    )
+    selected_door = st.session_state.openings.loc[selected_door_idx]
+    selected_room_row = current_rooms[
+        current_rooms["Бөлме"] == selected_door["Бөлме"]
+    ].iloc[0]
+    selected_wall_length = float(
+        selected_room_row["Ұзындығы"]
+        if selected_door["Қабырға"] in ["Төменгі", "Жоғарғы"]
+        else selected_room_row["Ені"]
+    )
+    max_door_offset = max(
+        0.0, selected_wall_length - float(selected_door["Ені"])
+    )
+    current_door_offset = min(
+        max(0.0, float(selected_door["Қашықтық"])), max_door_offset
+    )
+    moved_offset = st.slider(
+        "Қабырға басынан есіктің басталуына дейінгі қашықтық (м)",
+        min_value=0.0,
+        max_value=float(max_door_offset),
+        value=float(current_door_offset),
+        step=0.05,
+        key=f"move_door_slider_{st.session_state.version}_{selected_door_idx}"
+    )
+    st.caption(
+        f"Қабырға ұзындығы: {selected_wall_length:.2f} м · "
+        f"Есіктің ені: {float(selected_door['Ені']):.2f} м · "
+        f"Рұқсат етілген жылжу аралығы: 0–{max_door_offset:.2f} м"
+    )
+    if st.button("↔️ Есіктің орнын сақтау", type="primary", key=f"apply_door_move_{st.session_state.version}"):
+        moved_openings = st.session_state.openings.copy()
+        moved_openings.at[selected_door_idx, "Қашықтық"] = float(moved_offset)
+        try:
+            st.session_state.openings = clean_openings(
+                moved_openings, current_rooms
+            )
+            st.session_state.version += 1
+            st.success("Есік қабырға бойымен жаңа орынға жылжытылды.")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Есікті жылжыту қатесі: {e}")
+
+
+# 16B. ТЕРЕЗЕНІ ҚАБЫРҒА БОЙЫМЕН ҚОЛМЕН ЖЫЛЖЫТУ
+st.subheader("🪟 Терезені қабырға бойымен қолмен жылжыту")
+st.caption("Терезені таңда да, сырғытпамен қабырға бойындағы орнын өзгерт. Терезе қабырғаның шетінен шықпайды.")
+window_rows = st.session_state.openings[st.session_state.openings["Түрі"] == "Терезе"] if not st.session_state.openings.empty else pd.DataFrame(columns=OPENING_COLUMNS)
+if window_rows.empty:
+    st.info("Алдымен терезе қос. Содан кейін оны қабырға бойымен жылжыта аласың.")
+else:
+    window_options = {int(idx): f"{row['Бөлме']} — {row['Қабырға']} қабырға, терезе {float(row['Ені']):.2f} м (№{int(idx)+1})" for idx, row in window_rows.iterrows()}
+    selected_window_idx = st.selectbox("Жылжытылатын терезе", options=list(window_options.keys()), format_func=lambda idx: window_options[idx], key=f"move_window_select_{st.session_state.version}")
+    selected_window = st.session_state.openings.loc[selected_window_idx]
+    window_room_match = current_rooms[current_rooms["Бөлме"] == selected_window["Бөлме"]]
+    if not window_room_match.empty:
+        window_room = window_room_match.iloc[0]
+        window_wall_length = float(window_room["Ұзындығы"] if selected_window["Қабырға"] in ["Төменгі", "Жоғарғы"] else window_room["Ені"])
+        max_window_offset = max(0.0, window_wall_length - float(selected_window["Ені"]))
+        current_window_offset = min(max(0.0, float(selected_window["Қашықтық"])), max_window_offset)
+        moved_window_offset = st.slider("Қабырға басынан терезенің басталуына дейінгі қашықтық (м)", min_value=0.0, max_value=float(max_window_offset), value=float(current_window_offset), step=0.05, key=f"move_window_slider_{st.session_state.version}_{selected_window_idx}")
+        st.caption(f"Қабырға ұзындығы: {window_wall_length:.2f} м · Терезе ені: {float(selected_window['Ені']):.2f} м · Рұқсат етілген аралық: 0–{max_window_offset:.2f} м")
+        if st.button("↔️ Терезенің орнын сақтау", type="primary", key=f"apply_window_move_{st.session_state.version}"):
+            moved_openings = st.session_state.openings.copy()
+            moved_openings.at[selected_window_idx, "Қашықтық"] = float(moved_window_offset)
+            try:
+                st.session_state.openings = clean_openings(moved_openings, current_rooms)
+                st.session_state.version += 1
+                st.success("Терезе қабырға бойымен жаңа орынға жылжытылды.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Терезені жылжыту қатесі: {e}")
+
+
+# 17. ЕСІК ПЕН ТЕРЕЗЕ КЕСТЕСІ
 # =====================================================
 
 st.subheader("📋 Орнатылған есіктер мен терезелер")
