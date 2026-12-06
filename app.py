@@ -1713,7 +1713,7 @@ with tab_2d:
             selected_room_name = st.selectbox(
                 "Жылжытылатын бөлме",
                 room_names,
-                key=f"move_room_select_{st.session_state.version}"
+                key=f"move_room_select_manual_panel_{st.session_state.version}"
             )
             selected_idx = current_rooms.index[
                 current_rooms["Бөлме"].astype(str) == selected_room_name
