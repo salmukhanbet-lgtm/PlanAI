@@ -355,6 +355,90 @@ def create_default_plan(length=20.0, width=10.0):
 CORRIDOR_KEYWORDS = ("дәліз", "коридор")
 
 
+# Сұраныс мәтінінен бөлмелерді жергілікті түрде тану (Claude-сыз да жұмыс істейді).
+# (түйін, қалыпты атау, регулярлы өрнек, ұзындығы, ені)
+ROOM_CATALOG = [
+    ("bedroom", "Жатын бөлме", r"жатын\s*бөлме|жатақ\s*бөлме|спальн\w*", 4.0, 4.0),
+    ("living", "Қонақ бөлме", r"қонақ\s*бөлме|гостин\w*", 5.0, 4.5),
+    ("kitchen", "Ас үй", r"ас\s*үй|кухн\w*", 4.0, 3.5),
+    ("laundry", "Кір жуатын бөлме", r"кір\s*жуатын|прачечн\w*", 3.0, 2.5),
+    ("bath", "Жуынатын бөлме", r"жуынатын|ванн\w*|санузе\w*|санузл\w*", 2.5, 2.5),
+    ("toilet", "Дәретхана", r"дәретхана|әжетхана|туалет\w*", 1.5, 2.0),
+    ("hall", "Дәліз", r"дәліз|коридор\w*", 8.0, 1.5),
+    ("entrance", "Кіре беріс", r"кіре\s*беріс|кіреберіс|тамбур\w*|прихож\w*|входн\w*", 2.5, 2.0),
+    ("storage", "Қойма", r"қойма|кладов\w*", 2.0, 2.5),
+    ("study", "Кабинет", r"кабинет\w*", 3.5, 3.0),
+    ("garage", "Гараж", r"гараж\w*", 6.0, 3.5),
+    ("terrace", "Терраса", r"терраса\w*|веранд\w*", 5.0, 2.5),
+    ("wardrobe", "Гардероб", r"гардероб\w*", 2.0, 2.0),
+    ("dining", "Асхана", r"асхана|столов\w*", 4.0, 3.5),
+]
+
+NUMBER_WORDS = {
+    "бір": 1, "екі": 2, "үш": 3, "төрт": 4, "бес": 5,
+    "один": 1, "одна": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5,
+}
+
+ENTRANCE_PATTERN = r"кіре\s*беріс|кіреберіс|тамбур|прихож|входн"
+TOILET_PATTERN = r"дәретхана|әжетхана|туалет"
+
+
+def parse_request_rooms(prompt):
+    """Мәтіндегі бөлмелер мен олардың санын табады: «3 жатын бөлме, ас үй, дәліз»."""
+    text = str(prompt or "").lower()
+    found = []
+    for key, base, pattern, length, width in ROOM_CATALOG:
+        count = 0
+        first = None
+        for m in re.finditer(rf"(?<!\w)(?:{pattern})", text):
+            before = text[max(0, m.start() - 14):m.start()]
+            num = re.search(r"(\d+|[^\W\d_]+)\s*(?:-\s*)?(?:ші\s*)?$", before)
+            c = 1
+            if num:
+                token = num.group(1)
+                if token.isdigit():
+                    c = max(1, min(int(token), 12))
+                elif token in NUMBER_WORDS:
+                    c = NUMBER_WORDS[token]
+            count = max(count, c)
+            if first is None:
+                first = m.start()
+        if count:
+            found.append((first, {
+                "key": key, "name": base, "pattern": pattern,
+                "count": count, "length": length, "width": width
+            }))
+    return [item for _, item in sorted(found, key=lambda t: t[0])]
+
+
+def unique_room_name(base, taken, numbered=False):
+    """Бөлме атауын қайталамай жасайды (taken — кіші әріптегі бар атаулар жиыны)."""
+    candidate = f"{base} 1" if numbered else base
+    n = 1
+    while candidate.lower() in taken:
+        n += 1
+        candidate = f"{base} {n}"
+    taken.add(candidate.lower())
+    return candidate
+
+
+def build_local_plan_from_request(prompt, house_length, house_width):
+    """Claude қолжетімсіз болғанда: сұраныстағы бөлмелерді өзіміз танып орналастырамыз."""
+    items = parse_request_rooms(prompt)
+    if not items:
+        return None
+    rooms, taken = [], set()
+    for item in items:
+        for k in range(item["count"]):
+            rooms.append({
+                "Бөлме": unique_room_name(item["name"], taken, numbered=item["count"] > 1),
+                "Ұзындығы": item["length"], "Ені": item["width"],
+                "X": 0.0, "Y": 0.0
+            })
+    df = clean_rooms(pd.DataFrame(rooms))
+    return auto_repair_rooms(df, house_length, house_width)
+
+
 def find_corridor_index(df):
     """Кестедегі бірінші «Дәліз» бөлмесінің индексін қайтарады (жоқ болса None)."""
     for idx in range(len(df)):
@@ -399,14 +483,37 @@ def arrange_rooms_with_corridor(df, corridor_idx, house_length, house_width):
     if transposed:
         L, W = W, L  # есептеуді «көлденең дәліз» түрінде жүргіземіз
 
-    others = [i for i in range(len(df)) if i != corridor_idx]
+    # «Кіре беріс» дәліздің бір басына, «Дәретхана» дәліздің аяқ жағына қойылады.
+    def first_match(pattern, exclude):
+        for i in range(len(df)):
+            if i in exclude:
+                continue
+            if re.search(pattern, str(df.loc[i, "Бөлме"]).lower()):
+                return i
+        return None
+
+    entrance_idx = first_match(ENTRANCE_PATTERN, {corridor_idx})
+    toilet_idx = first_match(TOILET_PATTERN, {corridor_idx, entrance_idx})
 
     req = {}
-    for i in others:
+    for i in range(len(df)):
         a = float(df.loc[i, "Ұзындығы"])
         b = float(df.loc[i, "Ені"])
         run, depth = (b, a) if transposed else (a, b)
         req[i] = (max(run, 0.1), max(depth, 0.1))
+
+    cap_max = min(3.0, L * 0.25)
+    cap_w = {}
+    for i in (entrance_idx, toilet_idx):
+        if i is not None:
+            cap_w[i] = min(max(req[i][0], 1.2), max(cap_max, 1.2))
+    if L - sum(cap_w.values()) < 2.0:
+        cap_w = {}  # дәліз тым қысқа болып қалады: олар қарапайым бөлме болады
+    caps = set(cap_w)
+
+    others = [i for i in range(len(df)) if i != corridor_idx and i not in caps]
+    if not others:
+        return None
 
     ca = float(df.loc[corridor_idx, "Ұзындығы"])
     cb = float(df.loc[corridor_idx, "Ені"])
@@ -449,7 +556,13 @@ def arrange_rooms_with_corridor(df, corridor_idx, house_length, house_width):
         if number == len(blocks) - 1:
             height = W - y  # сыртқы шекараға дәл жеткіземіз
         if kind == "corridor":
-            frame[corridor_idx] = (0.0, y, L, height)
+            left_w = cap_w.get(entrance_idx, 0.0)
+            right_w = cap_w.get(toilet_idx, 0.0)
+            frame[corridor_idx] = (left_w, y, L - left_w - right_w, height)
+            if entrance_idx in cap_w:
+                frame[entrance_idx] = (0.0, y, left_w, height)
+            if toilet_idx in cap_w:
+                frame[toilet_idx] = (L - right_w, y, right_w, height)
         else:
             runs = [req[i][0] for i in members]
             scale = L / sum(runs)
@@ -509,9 +622,11 @@ def arrange_rooms(df, house_length, house_width):
     # «Дәліз» болса, оны орталыққа қойып, барлық бөлмені соған түйістіреміз.
     corridor_idx = find_corridor_index(df)
     if corridor_idx is not None and len(df) >= 2:
-        return arrange_rooms_with_corridor(
+        arranged = arrange_rooms_with_corridor(
             df, corridor_idx, house_length, house_width
         )
+        if arranged is not None:
+            return arranged
 
     # Бір қатарға бөлмелерді бастапқы ұзындықтары бойынша сыйғанша жинаймыз.
     rows = []
@@ -760,6 +875,10 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
     түсіріп қалдырма: орын тар болса, бөлмені кішірейтіп бер, бірақ өшірме.
     Дәліз сұралса, оны да "requested" ішіне «Дәліз» деп қос.
 
+12. «Кіре беріс» пен «Дәретхана» сұралса, оларды дәл осылай атап жеке бөлме
+    ретінде бер. Бағдарлама кіре берісті дәліздің бір басына, дәретхананы
+    дәліздің аяқ жағына өзі қояды.
+
 МІНДЕТТІ JSON ПІШІМІ (JSON-нан тыс мәтін қоспа):
 {{
   "rooms": [
@@ -848,6 +967,22 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
                 present.add(req_name.lower())
                 added_rooms.append(req_name)
 
+    # Сұраныс мәтінінен біз өзіміз тапқан бөлмелер (кіре беріс, дәретхана т.б.)
+    # Claude жауабында жетіспесе, оларды да қосамыз.
+    taken = {item["Бөлме"].strip().lower() for item in result}
+    for wanted in parse_request_rooms(user_request):
+        have = sum(
+            1 for item in result
+            if re.search(wanted["pattern"], item["Бөлме"].lower())
+        )
+        for k in range(have, wanted["count"]):
+            name = unique_room_name(wanted["name"], taken, numbered=wanted["count"] > 1)
+            result.append({
+                "Бөлме": name, "Ұзындығы": wanted["length"],
+                "Ені": wanted["width"], "X": 0.0, "Y": 0.0
+            })
+            added_rooms.append(name)
+
     ai_df = clean_rooms(pd.DataFrame(result))
     if ai_df.empty:
         raise ValueError("Claude бос бөлме жоспарын жасады.")
@@ -862,7 +997,24 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
     return plan
 
 def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
-    """Claude қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
+    """Claude қолжетімсіз болса, сұраныстағы бөлмелерді жергілікті түрде орналастырады."""
+
+    def local_plan(reason):
+        try:
+            plan = build_local_plan_from_request(prompt, house_length, house_width)
+        except Exception:
+            plan = None
+        if plan is not None:
+            names = ", ".join(plan["Бөлме"])
+            return plan, (
+                f"{reason} Сұранысыңыздағы бөлмелер жергілікті түрде танылып, "
+                f"{house_length:g} × {house_width:g} м үйге орналастырылды: {names}."
+            )
+        fallback = create_default_plan(house_length, house_width)
+        return fallback, (
+            f"{reason} Сұраныстан бөлмелерді тану мүмкін болмады, сондықтан "
+            f"{house_length:g} × {house_width:g} м өлшеміне стандартты жоспар жасалды."
+        )
 
     if api_key:
         try:
@@ -880,11 +1032,8 @@ def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
         except Exception as error:
             error_text = f"{type(error).__name__}: {error}"
             try:
-                fallback = create_default_plan(house_length, house_width)
-                return fallback, (
-                    "Claude жоспар жасай алмады. Оның орнына сіз енгізген "
-                    f"{house_length:g} × {house_width:g} м өлшеміне автоматты "
-                    f"жоспар жасалды. Claude қатесі: {error_text}"
+                return local_plan(
+                    f"Claude жоспар жасай алмады (қате: {error_text})."
                 )
             except Exception as fallback_error:
                 raise ValueError(
@@ -892,10 +1041,8 @@ def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
                     f"Автоматты жоспар да жасалмады: {fallback_error}"
                 )
 
-    fallback = create_default_plan(house_length, house_width)
-    return fallback, (
-        "ANTHROPIC_API_KEY табылмады. Claude қолданылмады, бірақ сіз енгізген "
-        f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
+    return local_plan(
+        "ANTHROPIC_API_KEY табылмады, Claude қолданылмады."
     )
 
 
