@@ -6,6 +6,7 @@ from matplotlib.patches import Arc
 import plotly.graph_objects as go
 import ezdxf
 import io
+import inspect
 import json
 import re
 import math
@@ -1388,14 +1389,19 @@ try:
         })
 
     initial_drawing = {"version": "4.4.0", "objects": drag_objects}
-    drag_result = st_canvas(
+    canvas_kwargs = dict(
         fill_color="rgba(0,0,0,0)", stroke_width=2,
         stroke_color="#263238", background_color="#FFFFFF",
         height=canvas_h, width=canvas_w,
         drawing_mode="transform", initial_drawing=initial_drawing,
-        display_toolbar=False, update_streamlit=True,
+        update_streamlit=True,
         key=f"room_drag_canvas_{st.session_state.version}"
     )
+    # Жаңа streamlit-drawable-canvas нұсқаларында display_toolbar параметрі жоқ:
+    # оны тек қолдау бар болса ғана береміз (ескі және жаңа нұсқамен жұмыс істейді).
+    if "display_toolbar" in inspect.signature(st_canvas).parameters:
+        canvas_kwargs["display_toolbar"] = False
+    drag_result = st_canvas(**canvas_kwargs)
     st.caption("Тек бөлменің орнын ауыстырыңыз. Бөлмені созу және бұру бұғатталған.")
 
     if st.button("💾 Сүйреп жылжытылған бөлмелерді сақтау", type="primary",
@@ -1431,6 +1437,13 @@ try:
             st.error(f"Жылжыту сақталмады: {drag_error}")
 except ImportError:
     st.warning("Тінтуірмен сүйреу модулі орнатылмаған. requirements.txt ішіне streamlit-drawable-canvas==0.9.3 қосыңыз.")
+except (TypeError, ValueError) as canvas_error:
+    # Жаңа streamlit-drawable-canvas нұсқасымен сәйкессіздік болса, бүкіл қолданба құламасын.
+    st.warning(
+        "Тінтуірмен сүйреу редакторы қосылмады (кітапхана нұсқасы сәйкес емес). "
+        "requirements.txt ішінде streamlit-drawable-canvas==0.9.3 деп көрсетіңіз. "
+        f"Қате: {canvas_error}. Бөлмені төмендегі X/Y өрістері арқылы жылжытуға болады."
+    )
 
 st.subheader("🖱️ Бөлмені қолмен жылжыту")
 st.caption("Бөлмені таңда да, X және Y координаталарын өзгерт. Бөлме мен оған бекітілген есік-терезелер бірге жылжиды.")
