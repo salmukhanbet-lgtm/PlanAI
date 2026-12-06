@@ -10,7 +10,7 @@ import json
 import re
 import math
 
-from google import genai
+import anthropic
 from streamlit_drawable_canvas import st_canvas
 
 
@@ -340,7 +340,7 @@ def create_default_plan(length=20.0, width=10.0):
 
 
 # =====================================================
-# 6. GEMINI AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
+# 6. CLAUDE AI АРҚЫЛЫ ЖОСПАР ЖАСАУ
 # =====================================================
 
 CORRIDOR_KEYWORDS = ("дәліз", "коридор")
@@ -689,23 +689,19 @@ def extract_house_dimensions(prompt, default_length, default_width):
 
 
 def generate_ai_rooms(prompt, api_key, house_length, house_width):
-    """Gemini сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
-    model_name = "gemini-3.5-flash-lite"
+    """Claude сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
+    model_name = "claude-sonnet-5-5"
     try:
-        configured_model = st.secrets.get("GEMINI_MODEL")
-        if configured_model:
-            candidate_model = str(configured_model).strip()
-            # Ескі, қолжетімсіз модель атауы конфигурацияда қалып қойса да,
-            # жаңа ұсынылған модельді қолданамыз.
-            if candidate_model and candidate_model != "gemini-2.5-flash":
-                model_name = candidate_model
+        configured_model = st.secrets.get("CLAUDE_MODEL")
+        if configured_model and str(configured_model).strip():
+            model_name = str(configured_model).strip()
     except Exception:
         pass
 
     if not api_key:
-        raise ValueError("GEMINI_API_KEY көрсетілмеген.")
+        raise ValueError("ANTHROPIC_API_KEY көрсетілмеген.")
 
-    client = genai.Client(api_key=api_key)
+    client = anthropic.Anthropic(api_key=api_key)
     user_request = (prompt or "").strip()
     if not user_request:
         user_request = "Ыңғайлы, функционалды бір қабатты тұрғын үй жоспарын жаса."
@@ -757,15 +753,22 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 }}
 """
 
-    response = client.models.generate_content(
+    response = client.messages.create(
         model=model_name,
-        contents=instruction,
-        config={"response_mime_type": "application/json"}
+        max_tokens=4096,
+        system=(
+            "Тек жарамды JSON қайтар: алдында да, соңында да түсіндірме "
+            "мәтін немесе Markdown белгілері болмасын."
+        ),
+        messages=[{"role": "user", "content": instruction}]
     )
 
-    answer = getattr(response, "text", None)
+    answer = "".join(
+        block.text for block in response.content
+        if getattr(block, "type", "") == "text"
+    )
     if not answer:
-        raise ValueError("Gemini бос жауап қайтарды. Сұранысты қысқартып қайта көріңіз.")
+        raise ValueError("Claude бос жауап қайтарды. Сұранысты қысқартып қайта көріңіз.")
 
     answer = answer.strip()
     answer = re.sub(r"^```(?:json)?\s*", "", answer, flags=re.IGNORECASE)
@@ -775,18 +778,18 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
     if not answer.startswith("{"):
         match = re.search(r"\{[\s\S]*\}", answer)
         if not match:
-            raise ValueError("Gemini жауабынан JSON табылмады.")
+            raise ValueError("Claude жауабынан JSON табылмады.")
         answer = match.group(0)
 
     try:
         data = json.loads(answer)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Gemini жарамсыз JSON қайтарды: {exc}") from exc
+        raise ValueError(f"Claude жарамсыз JSON қайтарды: {exc}") from exc
 
     rooms_data = data.get("rooms") if isinstance(data, dict) else None
     if not isinstance(rooms_data, list) or not rooms_data:
         note = data.get("notes", "") if isinstance(data, dict) else ""
-        raise ValueError(note or "Gemini жауабында бөлмелер тізімі жоқ.")
+        raise ValueError(note or "Claude жауабында бөлмелер тізімі жоқ.")
 
     result = []
     for index, item in enumerate(rooms_data, start=1):
@@ -807,7 +810,7 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
 
     ai_df = clean_rooms(pd.DataFrame(result))
     if ai_df.empty:
-        raise ValueError("Gemini бос бөлме жоспарын жасады.")
+        raise ValueError("Claude бос бөлме жоспарын жасады.")
 
     plan = arrange_rooms(ai_df, house_length, house_width)
     collisions = check_collisions(plan)
@@ -816,32 +819,32 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width):
     return plan
 
 def generate_plan_with_fallback(prompt, api_key, house_length, house_width):
-    """Gemini қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
+    """Claude қолжетімсіз болса, сол пайдаланушы өлшемімен жергілікті жоспар жасайды."""
 
     if api_key:
         try:
             ai_plan = generate_ai_rooms(
                 prompt, api_key, house_length, house_width
             )
-            return ai_plan, "Gemini үй жоспарын көрсетілген өлшемдерге сай жасады."
+            return ai_plan, "Claude үй жоспарын көрсетілген өлшемдерге сай жасады."
         except Exception as error:
             error_text = f"{type(error).__name__}: {error}"
             try:
                 fallback = create_default_plan(house_length, house_width)
                 return fallback, (
-                    "Gemini жоспар жасай алмады. Оның орнына сіз енгізген "
+                    "Claude жоспар жасай алмады. Оның орнына сіз енгізген "
                     f"{house_length:g} × {house_width:g} м өлшеміне автоматты "
-                    f"жоспар жасалды. Gemini қатесі: {error_text}"
+                    f"жоспар жасалды. Claude қатесі: {error_text}"
                 )
             except Exception as fallback_error:
                 raise ValueError(
-                    f"Gemini қатесі: {error_text}. "
+                    f"Claude қатесі: {error_text}. "
                     f"Автоматты жоспар да жасалмады: {fallback_error}"
                 )
 
     fallback = create_default_plan(house_length, house_width)
     return fallback, (
-        "GEMINI_API_KEY табылмады. Gemini қолданылмады, бірақ сіз енгізген "
+        "ANTHROPIC_API_KEY табылмады. Claude қолданылмады, бірақ сіз енгізген "
         f"{house_length:g} × {house_width:g} м өлшеміне автоматты жоспар жасалды."
     )
 
@@ -1145,14 +1148,14 @@ def create_3d_plot(rooms, house_length=None, house_width=None):
     )
 
     return fig# =====================================================
-# 11. SIDEBAR — GEMINI БАПТАУЛАРЫ
+# 11. SIDEBAR — CLAUDE БАПТАУЛАРЫ
 # =====================================================
 
 st.sidebar.header("⚙️ Жоба параметрлері")
-st.sidebar.subheader("🤖 Gemini AI")
+st.sidebar.subheader("🤖 Claude AI")
 
 try:
-    api_key = st.secrets.get("GEMINI_API_KEY")
+    api_key = st.secrets.get("ANTHROPIC_API_KEY")
     if api_key:
         api_key = str(api_key).strip()
 except Exception:
@@ -1224,12 +1227,12 @@ if st.session_state.ai_message:
 
 
 # =====================================================
-# 12. GEMINI-СІЗ АВТОМАТТЫ ЖОСПАР
+# 12. CLAUDE-СІЗ АВТОМАТТЫ ЖОСПАР
 # =====================================================
 
 st.sidebar.subheader("🏠 Автоматты жоспар")
 st.sidebar.write(
-    "Gemini істемесе де, жоғарыда енгізілген өлшемдермен жоспар жасалады."
+    "Claude істемесе де, жоғарыда енгізілген өлшемдермен жоспар жасалады."
 )
 
 if st.sidebar.button(
