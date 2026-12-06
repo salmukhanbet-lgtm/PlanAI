@@ -693,17 +693,29 @@ def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footpri
         if not math.isfinite(a) or not math.isfinite(b) or a <= 0 or b <= 0:
             raise ValueError(f"{name}: бөлме өлшемі дұрыс емес.")
         min_side, min_area = room_minimum(name)
-        if min(a, b) + 1e-6 < min_side or a*b + 1e-6 < min_area:
-            raise ValueError(f"{name}: AI ұсынған {a:.1f}×{b:.1f} м өлшемі эргономикалық бағдардан төмен.")
-        items.append({"name": name, "a": a, "b": b, "area": a*b})
+        items.append({"name": name, "a": a, "b": b, "area": a*b,
+                      "min_side": min_side, "min_area": min_area})
 
     available = L*W - (float(notch_width)*float(notch_height) if footprint == "L-тәрізді" else 0.0)
     total_area = sum(q["area"] for q in items)
-    if total_area > available + 1e-6:
-        raise ValueError(
-            f"AI ұсынған бөлмелер ауданы {total_area:.1f} м², ал үй контуры {available:.1f} м². "
-            "Бөлмелерді контурға сыйғызу үшін AI бөлме өлшемдерін қайта ұсынуы керек."
-        )
+    if available <= 0 or total_area <= 0:
+        raise ValueError("Үйдің қолжетімді ауданы немесе бөлмелер ауданы дұрыс емес.")
+
+    # Тек пайдаланушы сұраған бөлмелердің өлшемдерін ортақ коэффициентпен
+    # бейімдейміз. Жаңа бөлме қоспаймыз және бөлме атауларын өзгертпейміз.
+    # Ортақ масштаб бөлмелердің өзара аудандық пропорциясын сақтайды.
+    scale = math.sqrt(available / total_area)
+    for q in items:
+        q["a"] *= scale
+        q["b"] *= scale
+        q["area"] = q["a"] * q["b"]
+        if min(q["a"], q["b"]) + 1e-6 < q["min_side"] or q["area"] + 1e-6 < q["min_area"]:
+            raise ValueError(
+                f"{q['name']}: {available:.1f} м² үйге барлық сұралған бөлмені орналастыру үшін "
+                "өлшемді кішірейту санитарлық/эргономикалық минимумнан төмен түседі. "
+                "Үй габаритін үлкейту немесе бөлме құрамын өзгерту қажет."
+            )
+    total_area = sum(q["area"] for q in items)
 
     hall_tokens = ("дәліз", "холл")
     hall_items = [q for q in items if any(t in q["name"].lower() for t in hall_tokens)]
@@ -858,23 +870,23 @@ def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footpri
 
     dfs(0)
     if best_plan is not None:
-        # Бастапқы бөлмелердің өлшемдерін сақтаймыз; қалған контурды
-        # нақты холл сегменттері мен құрылымдық резервке жіктейміз.
-        completed = fill_unallocated_floor_area(
-            best_plan, L, W, footprint, notch_width, notch_height
-        )
-        # Негізгі бөлмелердің эргономикалық тексерісі сақталады.
-        primary = completed[~completed["Бөлме"].astype(str).str.startswith(("Қосымша холл", "Құрылымдық резерв"))]
-        validate_architectural_plan(primary,L,W,footprint,notch_width,notch_height)
-        # Қосылған холл сегменттері де контурдан шықпауға және қабаттаспауға тиіс.
+        # Қосымша бөлме/холл/резерв жасалмайды: тек AI ұсынған бөлмелер қалады.
+        completed = clean_rooms(best_plan)
+        validate_architectural_plan(completed,L,W,footprint,notch_width,notch_height)
         polygon_check = get_footprint_polygon(L,W,footprint,notch_width,notch_height)
         for _, rr in completed.iterrows():
             if not room_fits_footprint(rr, polygon_check):
                 raise ValueError(f"{rr['Бөлме']} контурдан шығып кетті.")
         if check_collisions(completed):
-            raise ValueError("Автоматты холл/резерв сегменттері басқа бөлмелермен қабаттасты.")
-        completed.attrs["utilization"] = 1.0
-        completed.attrs["unallocated_area"] = 0.0
+            raise ValueError("Бөлмелер бір-бірімен қабаттасты.")
+        placed_area = float((completed["Ұзындығы"] * completed["Ені"]).sum())
+        if abs(placed_area - available) > max(0.02, available * 0.0005):
+            raise ValueError(
+                f"Сұралған бөлмелер {placed_area:.1f} м² ғана алып тұр, ал контур {available:.1f} м². "
+                "Қосымша бөлме қоспай, өлшемдерді қайта оңтайландыру қажет."
+            )
+        completed.attrs["utilization"] = placed_area / available
+        completed.attrs["unallocated_area"] = max(0.0, available - placed_area)
         return completed
 
     raise ValueError(
