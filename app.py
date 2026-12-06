@@ -648,12 +648,13 @@ def validate_architectural_plan(plan, house_length, house_width, footprint="Ті
 
 
 def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
-    """AI ұсынған бөлмелерді нақты контурға backtracking арқылы сыйғызады.
+    """Бөлмелерді контурға жинақы, өзара жанасатын және дәлізге қосылатын етіп орналастырады.
 
-    Алдыңғы greedy-нұсқа бөлмелерді бір реттен орналастырып, ертерек таңдалған
-    сәтсіз координатадан кейін бүкіл жоспарды қате деп қабылдайтын. Бұл нұсқа
-    бірнеше ықтимал орын мен бұрылу бағытын іздейді, сәтсіз тармақтан кері
-    қайтады. Бөлме өлшемдері бірінші кезекте өзгеріссіз сақталады.
+    AI бөлме функциялары мен бастапқы өлшемдерді ұсынады. Бұл геометриялық ядро
+    координаталарды қайта есептеп, бөлмелерді контурға сыйғызады. Бірінші жарамды
+    нұсқаны қайтармайды: шектеулі іздеу ішінде сыртқы қабырғаға/көрші бөлмеге
+    жанасуы, орталық дәліздің орны және бос кеңістіктің аз болуы бойынша ең жақсы
+    нұсқаны таңдайды.
     """
     df = rooms_df.copy().reset_index(drop=True)
     L, W = float(house_length), float(house_width)
@@ -661,7 +662,7 @@ def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footpri
     if df.empty:
         raise ValueError("Gemini бөлмелер тізімін қайтармады.")
 
-    # Атаулар бірегей болсын.
+    # Бірдей атауларды ажырату
     seen = {}
     for i, name in enumerate(df["Бөлме"].astype(str)):
         base = name.strip() or "Бөлме"
@@ -672,18 +673,18 @@ def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footpri
     def room_minimum(name):
         n = name.lower()
         if "дәліз" in n or "холл" in n:
-            return (1.1, 1.1, 1.21)
+            return (1.1, 1.21)
         if any(k in n for k in ["жатын", "спальн"]):
-            return (2.7, 2.7, 9.0)
-        if "ас үй" in n or "асүй" in n:
-            return (2.4, 2.4, 7.2)
+            return (2.7, 9.0)
+        if "ас үй" in n or "асүй" in n or "кухн" in n:
+            return (2.4, 7.2)
         if any(k in n for k in ["жуынатын", "ванна", "душ", "санузел"]):
-            return (1.5, 1.5, 3.2)
+            return (1.5, 3.2)
         if any(k in n for k in ["дәретхана", "туалет", "wc"]):
-            return (1.1, 1.1, 1.8)
+            return (1.1, 1.8)
         if any(k in n for k in ["кіреберіс", "тамбур"]):
-            return (1.5, 1.5, 2.25)
-        return (1.2, 1.2, 2.0)
+            return (1.5, 2.25)
+        return (1.2, 2.0)
 
     items = []
     for _, r in df.iterrows():
@@ -691,108 +692,179 @@ def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footpri
         a, b = float(r["Ұзындығы"]), float(r["Ені"])
         if not math.isfinite(a) or not math.isfinite(b) or a <= 0 or b <= 0:
             raise ValueError(f"{name}: бөлме өлшемі дұрыс емес.")
-        min_side, _, min_area = room_minimum(name)
+        min_side, min_area = room_minimum(name)
         if min(a, b) + 1e-6 < min_side or a*b + 1e-6 < min_area:
             raise ValueError(f"{name}: AI ұсынған {a:.1f}×{b:.1f} м өлшемі эргономикалық бағдардан төмен.")
         items.append({"name": name, "a": a, "b": b, "area": a*b})
 
-    # Дәлізді орталық өзек ретінде бастапқыда іздейміз, кейін үлкен бөлмелерді
-    # орналастырамыз. Backtracking сәтсіз болса, реттілікті үлкен ауданнан бастайды.
-    def order_items(mode):
-        if mode == "hall_first":
-            return sorted(items, key=lambda q: (0 if ("дәліз" in q["name"].lower() or "холл" in q["name"].lower()) else 1, -q["area"]))
-        return sorted(items, key=lambda q: -q["area"])
+    available = L*W - (float(notch_width)*float(notch_height) if footprint == "L-тәрізді" else 0.0)
+    total_area = sum(q["area"] for q in items)
+    if total_area > available + 1e-6:
+        raise ValueError(
+            f"AI ұсынған бөлмелер ауданы {total_area:.1f} м², ал үй контуры {available:.1f} м². "
+            "Бөлмелерді контурға сыйғызу үшін AI бөлме өлшемдерін қайта ұсынуы керек."
+        )
 
-    # Көп торлық қадам емес, қабырғалардан туындайтын координаталар және
-    # 0.25 м тор қолданылады. Бұл іздеу кеңістігін шектейді.
-    def search(scale, ordered, node_limit=45000):
-        placed = []
-        nodes = 0
-        step = 0.25
-        hall_names = [q["name"].lower() for q in items if "дәліз" in q["name"].lower() or "холл" in q["name"].lower()]
+    hall_tokens = ("дәліз", "холл")
+    hall_items = [q for q in items if any(t in q["name"].lower() for t in hall_tokens)]
+    if not hall_items:
+        raise ValueError("Жоспарда дәліз/холл жоқ. Кіреберістен тарайтын дәлізді AI-ға қостырыңыз.")
 
-        def candidates_for(item):
-            a0, b0 = item["a"]*scale, item["b"]*scale
-            dims = [(a0,b0)]
-            if abs(a0-b0) > 1e-6:
-                dims.append((b0,a0))
-            out = []
-            for a,b in dims:
-                xs = {0.0, round(L-a,3)}
-                ys = {0.0, round(W-b,3)}
-                for old in placed:
-                    xs.update([round(old["X"]+old["Ұзындығы"],3), round(old["X"]-a,3)])
-                    ys.update([round(old["Y"]+old["Ені"],3), round(old["Y"]-b,3)])
-                # Тор координаталары бөлмелер арасында аз саңылау қалатын балама орындарды береді.
-                xs.update(round(i*step,3) for i in range(int(L/step)+1))
-                ys.update(round(i*step,3) for i in range(int(W/step)+1))
-                for x in sorted(xs):
-                    if x < -1e-6 or x+a > L+1e-6: continue
-                    for y in sorted(ys):
-                        if y < -1e-6 or y+b > W+1e-6: continue
-                        candidate={"Бөлме":item["name"],"Ұзындығы":a,"Ені":b,"X":x,"Y":y}
-                        if not room_fits_footprint(candidate, polygon): continue
-                        collision=False
-                        contact=0.0
-                        for old in placed:
-                            ox=min(x+a,old["X"]+old["Ұзындығы"])-max(x,old["X"])
-                            oy=min(y+b,old["Y"]+old["Ені"])-max(y,old["Y"])
-                            if ox>1e-5 and oy>1e-5:
-                                collision=True; break
-                            if abs(x+a-old["X"])<0.02 or abs(old["X"]+old["Ұзындығы"]-x)<0.02:
-                                contact += max(0.0,oy)
-                            if abs(y+b-old["Y"])<0.02 or abs(old["Y"]+old["Ені"]-y)<0.02:
-                                contact += max(0.0,ox)
-                        if collision: continue
-                        cx,cy=x+a/2,y+b/2
-                        is_hall=("дәліз" in item["name"].lower() or "холл" in item["name"].lower())
-                        center_cost=(abs(cx-L/2)/max(L,1)+abs(cy-W/2)/max(W,1)) if is_hall else 0
-                        # Жанасуды арттырып, дәлізді орталыққа жақын ұстаймыз.
-                        score=-contact*3 + center_cost*1.5
-                        out.append((score,x,y,a,b))
-            out.sort(key=lambda z:z[0])
-            return out[:180]
+    def order_items():
+        # Дәлізді алдымен орналастырып, қалған бөлмелерді ауданы бойынша үлкеннен кішіге.
+        halls = sorted(hall_items, key=lambda q: -q["area"])
+        others = sorted([q for q in items if q not in halls], key=lambda q: -q["area"])
+        return halls + others
 
-        def dfs(index):
-            nonlocal nodes
-            if index >= len(ordered):
-                # Тек геометриялық сыйымдылық жеткіліксіз: дайын планның
-                # дәліз/кіреберіс байланысы да дұрыс болуы керек. Байланыссыз
-                # бірінші нұсқаны қайтармай, іздеуді жалғастырамыз.
-                try:
-                    candidate_plan = clean_rooms(pd.DataFrame(placed))
-                    validate_architectural_plan(candidate_plan, L, W, footprint, notch_width, notch_height)
-                    return True
-                except Exception:
-                    return False
-            nodes += 1
-            if nodes > node_limit: return False
-            item=ordered[index]
-            for _,x,y,a,b in candidates_for(item):
-                placed.append({"Бөлме":item["name"],"Ұзындығы":a,"Ені":b,"X":x,"Y":y})
-                if dfs(index+1): return True
-                placed.pop()
-            return False
+    def exact_touch(a, b, tol=0.025):
+        x_overlap = min(a["X"]+a["Ұзындығы"], b["X"]+b["Ұзындығы"]) - max(a["X"], b["X"])
+        y_overlap = min(a["Y"]+a["Ені"], b["Y"]+b["Ені"]) - max(a["Y"], b["Y"])
+        vertical = (abs(a["X"]+a["Ұзындығы"]-b["X"]) <= tol or abs(b["X"]+b["Ұзындығы"]-a["X"]) <= tol) and y_overlap > 0.15
+        horizontal = (abs(a["Y"]+a["Ені"]-b["Y"]) <= tol or abs(b["Y"]+b["Ені"]-a["Y"]) <= tol) and x_overlap > 0.15
+        return max(0.0, y_overlap) if vertical else (max(0.0, x_overlap) if horizontal else 0.0)
 
-        if dfs(0):
-            return clean_rooms(pd.DataFrame(placed))
-        return None
+    def boundary_contact(r):
+        x, y = r["X"], r["Y"]
+        a, b = r["Ұзындығы"], r["Ені"]
+        # Тікбұрышты контурдың сыртқы қабырғалары
+        contact = 0.0
+        if abs(x) < 0.025: contact += b
+        if abs(y) < 0.025: contact += a
+        if abs(x+a-L) < 0.025: contact += b
+        if footprint != "L-тәрізді":
+            if abs(y+b-W) < 0.025: contact += a
+        else:
+            nx, ny = L-float(notch_width), W-float(notch_height)
+            if abs(y+b-W) < 0.025 and x < nx: contact += max(0.0, min(x+a,nx)-x)
+            if abs(x+a-nx) < 0.025 and y >= ny-0.025: contact += max(0.0, min(y+b,W)-max(y,ny))
+            if abs(y+b-ny) < 0.025 and x >= nx-0.025: contact += max(0.0, min(x+a,L)-max(x,nx))
+        return contact
 
-    # Алдымен AI ұсынған өлшемдерді сол күйі орналастырамыз.
-    # Тек алгоритмдік іздеу екі реттілікпен орындалады; бөлме аудандары
-    # пайдаланушы сұрамайынша кішірейтілмейді.
-    for mode in ("hall_first", "largest_first"):
-        result = search(1.0, order_items(mode))
-        if result is not None:
-            return result
+    ordered = order_items()
+    best_plan, best_score = None, -1e18
+    nodes = 0
+    node_limit = 2500
+    placed = []
 
-    total_area=sum(q["area"] for q in items)
-    available=L*W-(notch_width*notch_height if footprint=="L-тәрізді" else 0.0)
+    def candidates_for(item):
+        a0, b0 = item["a"], item["b"]
+        dims = [(a0,b0)]
+        if abs(a0-b0) > 1e-6:
+            dims.append((b0,a0))
+        candidates = set()
+        for a,b in dims:
+            xs = {0.0, round(L-a,3)}
+            ys = {0.0, round(W-b,3)}
+            if footprint == "L-тәрізді":
+                xs.add(round(L-float(notch_width)-a,3))
+                ys.add(round(W-float(notch_height)-b,3))
+            for old in placed:
+                xs.update((round(old["X"]+old["Ұзындығы"],3), round(old["X"]-a,3)))
+                ys.update((round(old["Y"]+old["Ені"],3), round(old["Y"]-b,3)))
+            for x in xs:
+                for y in ys:
+                    if x < -1e-6 or y < -1e-6 or x+a > L+1e-6 or y+b > W+1e-6:
+                        continue
+                    r={"Бөлме":item["name"],"Ұзындығы":a,"Ені":b,"X":x,"Y":y}
+                    if not room_fits_footprint(r, polygon):
+                        continue
+                    if any(
+                        min(x+a,o["X"]+o["Ұзындығы"]) > max(x,o["X"])+1e-5 and
+                        min(y+b,o["Y"]+o["Ені"]) > max(y,o["Y"])+1e-5
+                        for o in placed
+                    ):
+                        continue
+                    candidates.add((round(x,3),round(y,3),round(a,3),round(b,3)))
+        scored=[]
+        for x,y,a,b in candidates:
+            r={"Бөлме":item["name"],"Ұзындығы":a,"Ені":b,"X":x,"Y":y}
+            shared=sum(exact_touch(r,o) for o in placed)
+            wall=boundary_contact(r)
+            is_hall=any(t in item["name"].lower() for t in hall_tokens)
+            center=abs((x+a/2)-L/2)/max(L,1)+abs((y+b/2)-W/2)/max(W,1)
+            # Бөлмелерді бос кеңістікте қалдырмай, контурға және көршілеріне жанастыру.
+            score=shared*5.0 + wall*(1.5 if not is_hall else 0.5)
+            if is_hall:
+                score -= center*2.0
+            else:
+                # Жатын/қонақ бөлме/асүйдің сыртқы терезе қабырғасына жанасуын қолдау.
+                n=item["name"].lower()
+                if any(k in n for k in ("жатын","қонақ","ас үй","асүй")):
+                    score += wall*1.5
+            scored.append((score,r))
+        scored.sort(key=lambda z:z[0],reverse=True)
+        return [r for _,r in scored[:24]]
+
+    def complete_score():
+        # Әр бөлме басқа бөлмемен дәл жанасуы керек; бүкіл бөлме графы байланысқан болсын.
+        n=len(placed)
+        graph=[set() for _ in range(n)]
+        shared_total=0.0
+        for i in range(n):
+            for j in range(i+1,n):
+                c=exact_touch(placed[i],placed[j])
+                if c>0:
+                    graph[i].add(j); graph[j].add(i); shared_total+=c
+        hall_ids=[i for i,r in enumerate(placed) if any(t in r["Бөлме"].lower() for t in hall_tokens)]
+        if not hall_ids:
+            return None
+        reachable=set(hall_ids); stack=list(hall_ids)
+        while stack:
+            k=stack.pop()
+            for j in graph[k]:
+                if j not in reachable:
+                    reachable.add(j); stack.append(j)
+        if len(reachable)!=n:
+            return None
+        # Кіреберіс болса, дәлізбен тікелей жанасуы міндетті.
+        entrances=[i for i,r in enumerate(placed) if any(t in r["Бөлме"].lower() for t in ("кіреберіс","тамбур"))]
+        if entrances and not any(graph[i].intersection(set(hall_ids)) for i in entrances):
+            return None
+        boundary=sum(boundary_contact(r) for r in placed)
+        room_area=sum(r["Ұзындығы"]*r["Ені"] for r in placed)
+        coverage=room_area/max(available,1.0)
+        # Дәлізге тікелей жанасатын бөлмелер санына айқын басымдық береміз.
+        # Бұл бөлмелердің бір-бірінен өтіп қана жететін тізбекке айналуын азайтады.
+        direct_hall_contacts = 0
+        for i,r in enumerate(placed):
+            if i in hall_ids or any(t in r["Бөлме"].lower() for t in ("кіреберіс","тамбур")):
+                continue
+            if any(exact_touch(r, placed[j]) > 0 for j in hall_ids):
+                direct_hall_contacts += 1
+        # Дәлізді шамадан тыс үлкен қылмай, бірақ барлық бөлмеге жалғасатын өзек болуын қолдау.
+        hall_area=sum(r["Ұзындығы"]*r["Ені"] for r in placed if any(t in r["Бөлме"].lower() for t in hall_tokens))
+        hall_ratio=hall_area/max(room_area,1.0)
+        score=shared_total*8.0 + boundary*1.7 + coverage*12.0 + direct_hall_contacts*5.0 - max(0.0,hall_ratio-0.22)*35.0
+        return score
+
+    def dfs(index):
+        nonlocal nodes,best_plan,best_score
+        if nodes>=node_limit:
+            return
+        if index>=len(ordered):
+            score=complete_score()
+            if score is not None and score>best_score:
+                best_score=score
+                best_plan=clean_rooms(pd.DataFrame(placed))
+            return
+        nodes+=1
+        item=ordered[index]
+        for r in candidates_for(item):
+            placed.append(r)
+            # Қазірдің өзінде орналасқан әр бөлме дәлізбен немесе басқа бөлмемен жанасып тұруы тиіс.
+            if index==0 or any(exact_touch(r,o)>0 for o in placed[:-1]):
+                dfs(index+1)
+            placed.pop()
+
+    dfs(0)
+    if best_plan is not None:
+        validate_architectural_plan(best_plan,L,W,footprint,notch_width,notch_height)
+        return best_plan
+
     raise ValueError(
-        f"Бөлмелердің жалпы ауданы {total_area:.1f} м², қолжетімді контур ауданы {available:.1f} м². "
-        "Геометриялық іздеу бөлмелерді қабаттастырмай орналастыра алмады. Бұл міндетті түрде аудан жетіспейді деген сөз емес: "
-        "үйдің ұзындығы/ені мен L-тәрізді ойықтың өлшемін, сондай-ақ дәліздің өлшемін қайта есептеу қажет. "
-        "Бөлме өлшемдері автоматты түрде кішірейтілген жоқ."
+        f"Бөлмелер ауданы {total_area:.1f} м², контурдың қолжетімді ауданы {available:.1f} м². "
+        "Бөлмелерді қабаттастырмай, өзара жанастырып және дәлізге қосып орналастыру шешімі табылмады. "
+        "AI бөлме өлшемдерін үй габаритіне сай қайта ұсынуы немесе контур өлшемдері өзгертілуі керек."
     )
 
 def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
@@ -893,7 +965,10 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Т�
    - Бірдей өлшемді барлық бөлмеге беруге қатаң тыйым салынады: әр бөлменің
      ауданы функциясына қарай бөлек есептелсін.
    - Бөлмелер мен дәлізді үй габаритіне логикалық таратып орналастыр.
-     75% сияқты қатаң аудан шегін қолданба: пайдаланушы сұрамаған бөлмені
+   - Бөлмелерді контурдың ішінде кездейсоқ қалқып тұрған жеке тікбұрыштар етіп қойма: әр бөлме кемінде бір немесе бірнеше бөлменің қабырғасына дәл жанассын; дәлізден жетуге болатын біртұтас жоспар құр.
+   - Үйдің сыртқы периметрін тиімді пайдалан: жатын бөлме, қонақ бөлме және асүй сияқты күндізгі/тұрғын бөлмелерді мүмкіндігінше сыртқы қабырғаға жанастыр; ішкі аймақта дәліз, санитарлық торап, қойма сияқты терезесіз функциялар орналасуы мүмкін.
+   - Бөлмелердің арасына жоспарланбаған бос саңылау қалдырма. Қабырға қалыңдығы мен есік ойығы кейін есептеледі; бөлмелердің геометриялық шекаралары бір-біріне түйісуі керек.
+   75% сияқты қатаң аудан шегін қолданба: пайдаланушы сұрамаған бөлмені
      ойдан қоспа және бөлме өлшемдерін аудан пайызын толтыру үшін созба.
    - Үйдің оң/сол жақ бөліктерін, ортасын және кіреберіс бағытын пайдаланып,
      жоспарды бүкіл габаритке біркелкі әрі логикалық тарат.
