@@ -446,6 +446,68 @@ def arrange_rooms(df, house_length, house_width):
     return result
 
 
+def auto_repair_rooms(df, house_length, house_width):
+    """Шекарадан шыққан/қабаттасқан бөлмелерді автоматты түрде қайта орналастырады."""
+    df = clean_rooms(df).reset_index(drop=True)
+    L, W = float(house_length), float(house_width)
+    if L <= 0 or W <= 0:
+        raise ValueError("Үй өлшемдері нөлден үлкен болуы керек.")
+    if df.empty:
+        raise ValueError("Түзететін бөлмелер жоқ.")
+
+    # Бірінші кезекте бөлмелердің ұсынылған өлшемдерін сақтап қалуға тырысамыз.
+    prepared = df.copy()
+    for i in range(len(prepared)):
+        a = float(prepared.at[i, "Ұзындығы"])
+        b = float(prepared.at[i, "Ені"])
+        # Қажет болса бөлмені 90° бұрамыз.
+        if a > L and b <= L:
+            a, b = b, a
+        # Бөлме жеке өзі де шекараға сыймаса, өлшемін пропорционалды кішірейтеміз.
+        scale = min(1.0, L / max(a, 0.001), W / max(b, 0.001))
+        prepared.at[i, "Ұзындығы"] = max(0.5, a * scale)
+        prepared.at[i, "Ені"] = max(0.5, b * scale)
+        prepared.at[i, "X"] = 0.0
+        prepared.at[i, "Y"] = 0.0
+
+    try:
+        fixed = arrange_rooms(prepared, L, W)
+    except Exception:
+        # Күрделі/тым көп бөлме болса, үй аумағын тең тікбұрышты торға бөлеміз.
+        n = len(prepared)
+        cols = max(1, min(n, int(round((n * L / W) ** 0.5))))
+        rows_count = int(math.ceil(n / cols))
+        base_h = W / rows_count
+        fixed = prepared.copy()
+        index = 0
+        y = 0.0
+        for r in range(rows_count):
+            count = min(cols, n - index)
+            row_h = W - y if r == rows_count - 1 else base_h
+            x = 0.0
+            for c in range(count):
+                cell_w = L - x if c == count - 1 else L / count
+                fixed.at[index, "X"] = x
+                fixed.at[index, "Y"] = y
+                fixed.at[index, "Ұзындығы"] = cell_w
+                fixed.at[index, "Ені"] = row_h
+                x += cell_w
+                index += 1
+            y += row_h
+        fixed = clean_rooms(fixed)
+
+    # Соңғы геометриялық тексеріс.
+    for _, room in fixed.iterrows():
+        if (room["X"] < -0.001 or room["Y"] < -0.001 or
+            room["X"] + room["Ұзындығы"] > L + 0.001 or
+            room["Y"] + room["Ені"] > W + 0.001):
+            raise ValueError(f"«{room['Бөлме']}» бөлмесін үй шекарасына сыйғызу мүмкін болмады.")
+    overlaps = check_collisions(fixed)
+    if overlaps:
+        raise ValueError("Автоматты түзетуден кейін қабаттасу қалды: " + ", ".join(overlaps))
+    return fixed
+
+
 def extract_house_dimensions(prompt, default_length, default_width):
     """Мәтіндегі 15x12, 15×12 м немесе ұзындық/ені жазылған өлшемді анықтайды."""
     text = str(prompt or "")
@@ -1554,28 +1616,42 @@ collisions = check_collisions(current_rooms)
 outside_rooms = []
 for _, room in current_rooms.iterrows():
     if (
-        float(room["X"]) + float(room["Ұзындығы"]) > house_length + 0.001
+        float(room["X"]) < -0.001
+        or float(room["Y"]) < -0.001
+        or float(room["X"]) + float(room["Ұзындығы"]) > house_length + 0.001
         or float(room["Y"]) + float(room["Ені"]) > house_width + 0.001
     ):
         outside_rooms.append(str(room["Бөлме"]))
 
-if outside_rooms:
-    st.error(
-        f"Үйдің {house_length:g} × {house_width:g} м шекарасынан шыққан бөлмелер: "
-        + ", ".join(outside_rooms)
-        + ". Өлшемдерін немесе координаталарын түзетіңіз."
-    )
-else:
-    st.success(
-        f"Барлық бөлме {house_length:g} × {house_width:g} м үй шекарасының ішінде."
-    )
+# Қате табылса, пайдаланушыдан қолмен түзетуді күтпей автоматты жөндейміз.
+if outside_rooms or collisions:
+    try:
+        repaired_rooms = auto_repair_rooms(current_rooms, house_length, house_width)
+        st.session_state.rooms = repaired_rooms
+        # Есік/терезелерді бөлме атауы бойынша сақтап, жаңа қабырға өлшеміне сәйкестендіреміз.
+        st.session_state.openings = clean_openings(
+            st.session_state.openings, repaired_rooms
+        )
+        st.session_state.version += 1
+        current_rooms = repaired_rooms
+        current_openings = clean_openings(st.session_state.openings, current_rooms)
+        st.success(
+            "🤖 Жоспар автоматты түрде түзетілді: бөлмелер үй шекарасының ішіне "
+            "қайта орналастырылды, қабаттасу жойылды. Бөлме өлшемдері қажет жерде өзгертілді."
+        )
+        collisions = check_collisions(current_rooms)
+        outside_rooms = []
+    except Exception as repair_error:
+        st.error(
+            "Автоматты түзету аяқталмады: " + str(repair_error) +
+            ". Үй өлшемін үлкейтіңіз немесе бөлмелер санын азайтыңыз."
+        )
 
-if collisions:
-    st.warning(
-        "Бөлмелер қабаттасып тұр: " + "; ".join(collisions)
+if not outside_rooms and not collisions:
+    st.success(
+        f"Барлық бөлме {house_length:g} × {house_width:g} м үй шекарасының ішінде "
+        "және бір-бірімен қабаттаспайды."
     )
-else:
-    st.success("Бөлмелер қабаттаспайды. AI жоспары саңылаусыз түйісіп орналасуы тиіс.")# =====================================================
 # 18. DXF ФАЙЛЫН ДАЙЫНДАУ
 # =====================================================
 
