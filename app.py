@@ -858,14 +858,118 @@ def place_ai_rooms_inside_footprint(rooms_df, house_length, house_width, footpri
 
     dfs(0)
     if best_plan is not None:
-        validate_architectural_plan(best_plan,L,W,footprint,notch_width,notch_height)
-        return best_plan
+        # Бастапқы бөлмелердің өлшемдерін сақтаймыз; қалған контурды
+        # нақты холл сегменттері мен құрылымдық резервке жіктейміз.
+        completed = fill_unallocated_floor_area(
+            best_plan, L, W, footprint, notch_width, notch_height
+        )
+        # Негізгі бөлмелердің эргономикалық тексерісі сақталады.
+        primary = completed[~completed["Бөлме"].astype(str).str.startswith(("Қосымша холл", "Құрылымдық резерв"))]
+        validate_architectural_plan(primary,L,W,footprint,notch_width,notch_height)
+        # Қосылған холл сегменттері де контурдан шықпауға және қабаттаспауға тиіс.
+        polygon_check = get_footprint_polygon(L,W,footprint,notch_width,notch_height)
+        for _, rr in completed.iterrows():
+            if not room_fits_footprint(rr, polygon_check):
+                raise ValueError(f"{rr['Бөлме']} контурдан шығып кетті.")
+        if check_collisions(completed):
+            raise ValueError("Автоматты холл/резерв сегменттері басқа бөлмелермен қабаттасты.")
+        completed.attrs["utilization"] = 1.0
+        completed.attrs["unallocated_area"] = 0.0
+        return completed
 
     raise ValueError(
         f"Бөлмелер ауданы {total_area:.1f} м², контурдың қолжетімді ауданы {available:.1f} м². "
         "Бөлмелерді қабаттастырмай, өзара жанастырып және дәлізге қосып орналастыру шешімі табылмады. "
         "AI бөлме өлшемдерін үй габаритіне сай қайта ұсынуы немесе контур өлшемдері өзгертілуі керек."
     )
+
+
+def fill_unallocated_floor_area(plan, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
+    """Үй контуры ішіндегі жоспарланбаған қалдықты өлшеп, холл/құрылым аймақтарына бөледі.
+
+    Бұл бөлме өлшемдерін созбайды және бар бөлмелерді жылжытпайды. Ортогональ
+    контур мен бөлмелердің Y шекаралары бойынша бос аралықтарды тікбұрыштарға
+    жіктейді. Кең әрі пайдалануға болатын қалдықтар холл сегменттері болады;
+    өте жіңішке қалдықтар құрылымдық/қабырға резерві ретінде белгіленеді.
+    """
+    base = clean_rooms(plan)
+    L, W = float(house_length), float(house_width)
+    eps = 1e-5
+    y_edges = {0.0, W}
+    if footprint == "L-тәрізді":
+        y_edges.add(max(0.0, W-float(notch_height)))
+    for _, r in base.iterrows():
+        y_edges.add(max(0.0, min(W, float(r["Y"]))))
+        y_edges.add(max(0.0, min(W, float(r["Y"])+float(r["Ені"]))))
+    ys = sorted(y_edges)
+
+    # Әр көлденең белдеудегі бос X аралықтарын табу.
+    bands = []
+    for y0, y1 in zip(ys[:-1], ys[1:]):
+        if y1-y0 <= eps:
+            continue
+        ym = (y0+y1)/2
+        xmax = L
+        if footprint == "L-тәрізді" and ym > W-float(notch_height)+eps:
+            xmax = L-float(notch_width)
+        intervals = [(0.0, xmax)] if xmax > eps else []
+        occupied = []
+        for _, r in base.iterrows():
+            ry0, ry1 = float(r["Y"]), float(r["Y"])+float(r["Ені"])
+            if ry0 < ym+eps and ry1 > ym-eps:
+                occupied.append((float(r["X"]), float(r["X"])+float(r["Ұзындығы"])))
+        occupied.sort()
+        for ox0, ox1 in occupied:
+            nxt=[]
+            for ix0, ix1 in intervals:
+                if ox1 <= ix0+eps or ox0 >= ix1-eps:
+                    nxt.append((ix0,ix1))
+                else:
+                    if ox0 > ix0+eps: nxt.append((ix0,min(ox0,ix1)))
+                    if ox1 < ix1-eps: nxt.append((max(ox1,ix0),ix1))
+            intervals=nxt
+        bands.append((y0,y1,[(round(a,4),round(b,4)) for a,b in intervals if b-a>eps]))
+
+    # Бірдей X аралықтарын көршілес белдеулер бойынша тігінен біріктіру.
+    active = {}
+    rects = []
+    for y0,y1,intervals in bands:
+        current=set(intervals)
+        for key, start_y in list(active.items()):
+            if key not in current:
+                rects.append((key[0], start_y, key[1]-key[0], y0-start_y))
+                del active[key]
+        for key in current:
+            if key not in active:
+                active[key]=y0
+    for key,start_y in active.items():
+        rects.append((key[0],start_y,key[1]-key[0],W-start_y))
+
+    additions=[]
+    idx=1
+    for x,y,a,b in rects:
+        area=a*b
+        if area < 0.04:
+            continue
+        # Қалдық өтетін жолға жарамды болса — холл сегменті; тар жолақ — құрылымдық резерв.
+        if min(a,b) >= 1.05:
+            name=f"Қосымша холл {idx}"
+        else:
+            name=f"Құрылымдық резерв {idx}"
+        additions.append({"Бөлме":name,"Ұзындығы":a,"Ені":b,"X":x,"Y":y})
+        idx += 1
+    if additions:
+        result=pd.concat([base,pd.DataFrame(additions)],ignore_index=True)
+    else:
+        result=base
+    result=clean_rooms(result)
+
+    # Есептік жабылу: бөлме + холл + құрылым резерві контур ауданын толық жабуы тиіс.
+    target=L*W-(float(notch_width)*float(notch_height) if footprint=="L-тәрізді" else 0.0)
+    used=float((result["Ұзындығы"]*result["Ені"]).sum())
+    if abs(target-used) > max(0.05,target*0.002):
+        raise ValueError(f"Контур толық бөлінбеді: {target-used:.2f} м² есептелмеген қалдық қалды.")
+    return result
 
 def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Тікбұрышты", notch_width=0.0, notch_height=0.0):
     """Gemini сұранысты түсініп, берілген габаритке сай бөлме жоспарын құрады."""
@@ -974,9 +1078,12 @@ def generate_ai_rooms(prompt, api_key, house_length, house_width, footprint="Т�
      жоспарды бүкіл габаритке біркелкі әрі логикалық тарат.
    - Дәліз тек жеке бөлме атауы болып қалмасын: ол кіреберіс пен жатын,
      қоғамдық және санитарлық аймақтарды нақты геометриялық түрде жалғастырсын.
-   - Егер бүкіл үй ауданы бөлмелермен толық жабылмаса, қалған аумақты
-     дәліз/холл/қойма сияқты нақты функционалдық кеңістік ретінде жоспарла;
-     ойдан шығарылған бос бөлме қалдырма.
+   - Үйдің пайдалы ауданын жоспарлау кестесінде толық есепте: негізгі бөлмелер,
+     кіреберіс, дәліз/холл, қойма/гардероб және қажет техникалық аймақтар.
+     Пайдаланушы сұрамаған жатын бөлме не санитарлық бөлмені қоспа.
+     Қалған ауданға ең алдымен ыңғайлы холл/дәліз және қажет болса қойма ұсын;
+     дәлізді тек аудан толтыру үшін шектен тыс кеңейтпе. Геометриялық ядро
+     контурдың есептелмеген қалдығын бөлек сегменттерге жіктейді.
    - Егер пайдаланушы сұраған бағдарлама габаритке сыймаса, бөлмелерді
      негізсіз алып тастама. "notes" өрісінде нақты қай талаптар сыймайтынын
      және қандай өзгеріс қажет екенін жаз.
